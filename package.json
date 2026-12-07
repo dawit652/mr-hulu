@@ -10,7 +10,8 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "fixtures": "tsx scripts/save-fixtures.ts"
+    "fixtures": "tsx scripts/save-fixtures.ts",
+    "load-test": "tsx scripts/load-test.ts"
   },
   "dependencies": {
     "zod": "^4.6.7"

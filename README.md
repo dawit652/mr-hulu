@@ -103,3 +103,11 @@ const hulu = new GuardedHuluClient(
   new CircuitBreaker({ onCircuitOpen: (info) => alertOps(`Hulusport circuit open: ${info.reason}`) }),
 );
 ```
+
+## Load testing
+
+```bash
+npm run load-test
+```
+
+Starts a mock of the API on `127.0.0.1` (`scripts/mock-server.ts`) that replays the fixtures, with configurable latency, `Last-Modified` / ETag / 304, and injectable 429, 403 and 5xx responses, then drives the client against it: stampedes from several clients, duplicate calls, conditional polling, a 429 storm, a 403 block, a 5xx outage, raw client capacity, and the production defaults in real time. Every request goes through a guard that refuses any host other than `127.0.0.1`, so nothing reaches Hulusport. It prints PASS/FAIL per check and exits non-zero on failure.
