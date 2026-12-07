@@ -145,6 +145,10 @@ export class RateLimiter {
   }
 }
 
+/** The real API. Over the real network it is never paced faster than one request start per second. */
+export const REAL_API_ORIGIN = "https://api.hulusport.com";
+export const REAL_API_MIN_INTERVAL_MS = 1_000;
+
 const sharedLimiters = new Map<string, RateLimiter>();
 
 /**
@@ -170,6 +174,13 @@ export class HttpClient {
 
   constructor(options: Partial<HttpClientOptions> = {}) {
     this.options = { ...DEFAULT_HTTP_OPTIONS, ...options };
+    const realTraffic =
+      this.options.fetch === DEFAULT_HTTP_OPTIONS.fetch && new URL(this.options.baseUrl).origin === REAL_API_ORIGIN;
+    if (realTraffic && this.options.minIntervalMs < REAL_API_MIN_INTERVAL_MS) {
+      throw new RangeError(
+        `minIntervalMs must be at least ${REAL_API_MIN_INTERVAL_MS} ms against ${REAL_API_ORIGIN}, got ${this.options.minIntervalMs}`,
+      );
+    }
     this.limiter = this.options.limiter ?? sharedLimiter(this.options.baseUrl);
   }
 

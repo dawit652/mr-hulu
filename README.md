@@ -44,7 +44,7 @@ Repeat requests are cheap. The client remembers each response's `Last-Modified` 
 | `retryBaseDelayMs` / `retryMaxDelayMs` | `1000` / `30000` | Exponential backoff with jitter (50–100% of `base * 2^n`, capped). |
 | `maxRetryAfterMs` | `120000` | A 429 asking to wait longer than this is thrown, not waited out. |
 | `responseCacheSize` | `256` | Responses remembered per client for conditional requests, least recently used dropped first. `0` disables. |
-| `minIntervalMs` | `1000` | Minimum gap between request starts, shared by concurrent calls. |
+| `minIntervalMs` | `1000` | Minimum gap between request starts, shared by concurrent calls. Values below 1000 are refused against the real API (see [Rate limits and budget](#rate-limits-and-budget)). |
 | `userAgent` | `mr-hulu-client/0.1 (+https://github.com/dawit652/mr-hulu)` | Honest client name plus a contact URL. |
 | `headers` | | Extra headers sent with every request, on top of the defaults `Accept: application/json` and `Accept-Encoding: gzip, deflate, br`. |
 | `onRetry` | | Called before each retry sleep. |
@@ -113,3 +113,22 @@ npm run load-test
 ```
 
 Starts a mock of the API on `127.0.0.1` (`scripts/mock-server.ts`) that replays the fixtures, with configurable latency, `Last-Modified` / ETag / 304, and injectable 429, 403 and 5xx responses, then drives the client against it: stampedes from several clients, duplicate calls, conditional polling, a 429 storm, a 403 block, a 5xx outage, raw client capacity, and the production defaults in real time. Every request goes through a guard that refuses any host other than `127.0.0.1`, so nothing reaches Hulusport. It prints PASS/FAIL per check and exits non-zero on failure.
+
+## Rate limits and budget
+
+The API publishes no limits: no `Cache-Control`, no rate-limit headers, and no 429 seen so far. Its responses are cached by Cloudflare for roughly 30–40 seconds. So the client caps itself instead:
+
+- **Hard ceiling: 1 request start per second, so 3,600 requests per hour**, for every client in the process talking to `https://api.hulusport.com`, including retries and circuit-breaker probes. With the built-in `fetch`, a lower `minIntervalMs` is refused. Separate processes or machines each get their own budget, so run one.
+- **No URL more often than every ~40 seconds.** Faster than Cloudflare's cache only returns the same data (as a cheap 304, but still a request).
+- **A 429 pauses everything** until its `Retry-After`; **a 403 stops everything** when you use `GuardedHuluClient`.
+
+**Matches per hour.** Plan scheduled work at about 3,000 requests per hour, leaving one slot in six free so retries, probes and one-off calls don't push scheduled polls late. Polling the lists takes about 102 of those (the live list every 40 s: 90; the prematch list every 5 min: 12; config every 6 h). That leaves **about 2,900 match requests per hour**:
+
+| How often each match is refreshed | Matches you can cover |
+| --- | --- |
+| Once (one-off fetches) | ~2,900 per hour |
+| Every 5 minutes | ~240 |
+| Every 60 seconds | ~48 |
+| Every 40 seconds (as fresh as the cache allows) | ~32 |
+
+For example, 24 live matches every 40 s use 2,160 requests per hour; the remaining ~740 cover all 1,162 prematch matches once every ~95 minutes. The list endpoints carry each event's main markets for every event in a single request, so fetch match details only where you need all of a match's markets.

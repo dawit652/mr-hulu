@@ -279,6 +279,15 @@ describe("HttpClient.getJson", () => {
     expect(startedAt).toEqual([0, 5_000, 6_000]);
   });
 
+  it("refuses a floor below 1000 ms against the real API with the built-in fetch", () => {
+    expect(() => new HttpClient({ minIntervalMs: 500 })).toThrow(RangeError);
+    expect(() => new HuluClient({ minIntervalMs: 0 })).toThrow("must be at least 1000 ms against https://api.hulusport.com");
+    expect(() => new HttpClient()).not.toThrow();
+    // A mocked fetch, or any other origin such as the local mock server, is not real traffic.
+    expect(() => new HttpClient({ minIntervalMs: 0, fetch: vi.fn() as unknown as typeof globalThis.fetch })).not.toThrow();
+    expect(() => new HttpClient({ minIntervalMs: 0, baseUrl: "http://127.0.0.1:1" })).not.toThrow();
+  });
+
   it("shares one start budget across separately created clients for the same API", async () => {
     const startedAt: number[] = [];
     const a = new HuluClient(spaced("https://shared-budget.test", startedAt));
