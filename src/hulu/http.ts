@@ -31,7 +31,10 @@ export interface HttpClientOptions {
   retryMaxDelayMs: number;
   /** A 429 whose Retry-After exceeds this is thrown immediately instead of waited out. */
   maxRetryAfterMs: number;
-  /** Minimum gap between request starts across all calls on this client. 0 disables. */
+  /**
+   * Minimum gap between request starts, enforced by `limiter`. By default that
+   * limiter is shared by every client in this process for the same API origin. 0 disables.
+   */
   minIntervalMs: number;
   /** Identifies this client honestly, with a contact URL. Never a browser string. */
   userAgent: string;
@@ -42,6 +45,8 @@ export interface HttpClientOptions {
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   now: () => number;
   random: () => number;
+  /** Spaces request starts. Defaults to the process-wide limiter for baseUrl's origin. */
+  limiter?: RateLimiter;
 }
 
 export interface RequestOptions {
@@ -75,12 +80,45 @@ export const DEFAULT_HTTP_OPTIONS: HttpClientOptions = {
   random: Math.random,
 };
 
+/**
+ * Spaces request starts at least `intervalMs` apart. Slots are reserved
+ * synchronously, so concurrent callers queue up instead of racing.
+ * Client-side politeness; unrelated to the server's 429.
+ */
+export class RateLimiter {
+  private nextSlotAt = 0;
+
+  /** Reserves the next start slot and returns how long to wait for it (0 = start now). */
+  reserve(now: number, intervalMs: number): number {
+    const startAt = Math.max(now, this.nextSlotAt);
+    this.nextSlotAt = startAt + intervalMs;
+    return startAt - now;
+  }
+}
+
+const sharedLimiters = new Map<string, RateLimiter>();
+
+/**
+ * The process-wide limiter for a base URL's origin. Every client for the same
+ * API shares it, so creating a second client cannot double the request rate.
+ */
+export function sharedLimiter(baseUrl: string): RateLimiter {
+  const origin = new URL(baseUrl).origin;
+  let limiter = sharedLimiters.get(origin);
+  if (!limiter) {
+    limiter = new RateLimiter();
+    sharedLimiters.set(origin, limiter);
+  }
+  return limiter;
+}
+
 export class HttpClient {
   readonly options: Readonly<HttpClientOptions>;
-  private nextSlotAt = 0;
+  private readonly limiter: RateLimiter;
 
   constructor(options: Partial<HttpClientOptions> = {}) {
     this.options = { ...DEFAULT_HTTP_OPTIONS, ...options };
+    this.limiter = this.options.limiter ?? sharedLimiter(this.options.baseUrl);
   }
 
   buildUrl(path: string, query: RequestOptions["query"] = {}): string {
@@ -145,14 +183,12 @@ export class HttpClient {
     return { url, status: res.status, headers: res.headers, text, data };
   }
 
-  /** Reserves the next start slot synchronously, so concurrent callers queue up. */
+  /** Waits for this request's start slot on the (usually shared) limiter. */
   private async throttle(signal: AbortSignal | undefined): Promise<void> {
     const { minIntervalMs } = this.options;
     if (minIntervalMs <= 0) return;
-    const now = this.options.now();
-    const startAt = Math.max(now, this.nextSlotAt);
-    this.nextSlotAt = startAt + minIntervalMs;
-    if (startAt > now) await this.options.sleep(startAt - now, signal);
+    const waitMs = this.limiter.reserve(this.options.now(), minIntervalMs);
+    if (waitMs > 0) await this.options.sleep(waitMs, signal);
   }
 
   /** Returns undefined when the server asks us to wait longer than we are willing to. */

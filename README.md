@@ -47,6 +47,10 @@ try {
 | `onRetry` | | Called before each retry sleep. |
 | `onWarning` | `console.warn` | Called for each market (`getMatch`) or config entry (`getConfig`) skipped as invalid, with its path and raw ids. |
 
+## Request spacing
+
+`minIntervalMs` is enforced by one limiter shared by every client in the process that talks to the same API origin, so creating a second `HuluClient` cannot double the request rate. A different origin (for example a local mock server) gets its own budget. Pass `limiter` to share a budget explicitly or to isolate a client in tests. Separate processes do not share a budget.
+
 ## Errors
 
 All errors extend `HuluApiError` and carry the request `url`.

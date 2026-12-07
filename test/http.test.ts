@@ -11,6 +11,7 @@ import {
   NetworkError,
   NotFoundError,
   RateLimitError,
+  RateLimiter,
   ServerError,
   TimeoutError,
   ValidationError,
@@ -178,6 +179,41 @@ describe("HttpClient.getJson", () => {
     const { http, sleeps } = setup([json({}), json({}), json({})], { minIntervalMs: 1_000, now: () => 0 });
     await Promise.all([http.getJson("/a/"), http.getJson("/b/"), http.getJson("/c/")]);
     expect(sleeps).toEqual([1_000, 2_000]);
+  });
+
+  // Each test below uses its own made-up origin, because the default limiter is shared per origin process-wide.
+  const spaced = (baseUrl: string, sleeps: number[], extra: Partial<HttpClientOptions> = {}) => ({
+    baseUrl,
+    minIntervalMs: 1_000,
+    now: () => 0,
+    sleep: async (ms: number) => void sleeps.push(ms),
+    fetch: (async () => json({})) as typeof globalThis.fetch,
+    ...extra,
+  });
+
+  it("shares one start budget across separately created clients for the same API", async () => {
+    const sleeps: number[] = [];
+    const a = new HuluClient(spaced("https://shared-budget.test", sleeps));
+    const b = new HuluClient(spaced("https://shared-budget.test", sleeps));
+    await Promise.all([a.getConfigResponse(), b.getConfigResponse(), a.getMatchResponse(1)]);
+    expect(sleeps).toEqual([1_000, 2_000]);
+  });
+
+  it("keeps a separate budget for each API origin", async () => {
+    const sleeps: number[] = [];
+    const one = new HttpClient(spaced("https://budget-one.test", sleeps));
+    const two = new HttpClient(spaced("https://budget-two.test", sleeps));
+    await Promise.all([one.getJson("/x/"), two.getJson("/x/")]);
+    expect(sleeps).toEqual([]);
+  });
+
+  it("uses an explicitly passed limiter, e.g. to share one budget across origins", async () => {
+    const sleeps: number[] = [];
+    const limiter = new RateLimiter();
+    const one = new HttpClient(spaced("https://budget-three.test", sleeps, { limiter }));
+    const two = new HttpClient(spaced("https://budget-four.test", sleeps, { limiter }));
+    await Promise.all([one.getJson("/x/"), two.getJson("/x/")]);
+    expect(sleeps).toEqual([1_000]);
   });
 });
 

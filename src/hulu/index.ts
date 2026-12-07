@@ -2,7 +2,9 @@ export { HuluClient, endpoints, type CallOptions, type HuluClientOptions } from 
 export {
   DEFAULT_HTTP_OPTIONS,
   HttpClient,
+  RateLimiter,
   parseRetryAfter,
+  sharedLimiter,
   type HttpClientOptions,
   type JsonResponse,
   type RequestOptions,
