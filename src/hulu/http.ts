@@ -24,7 +24,7 @@ export interface HttpClientOptions {
   baseUrl: string;
   /** Per-attempt budget covering connect, headers and body. */
   timeoutMs: number;
-  /** Retries after the first attempt, for 429, 5xx, timeouts and network errors. */
+  /** Retries after the first attempt, for 429, 5xx, timeouts and network errors. 2 = at most 3 attempts. */
   maxRetries: number;
   /** Backoff for attempt n is ~retryBaseDelayMs * 2^n, jittered, capped at retryMaxDelayMs. */
   retryBaseDelayMs: number;
@@ -33,6 +33,7 @@ export interface HttpClientOptions {
   maxRetryAfterMs: number;
   /** Minimum gap between request starts across all calls on this client. 0 disables. */
   minIntervalMs: number;
+  /** Identifies this client honestly, with a contact URL. Never a browser string. */
   userAgent: string;
   headers: Record<string, string>;
   onRetry?: (info: RetryInfo) => void;
@@ -61,12 +62,12 @@ export interface JsonResponse {
 export const DEFAULT_HTTP_OPTIONS: HttpClientOptions = {
   baseUrl: "https://api.hulusport.com",
   timeoutMs: 15_000,
-  maxRetries: 3,
+  maxRetries: 2,
   retryBaseDelayMs: 1_000,
   retryMaxDelayMs: 30_000,
   maxRetryAfterMs: 120_000,
   minIntervalMs: 1_000,
-  userAgent: "mr-hulu-client/0.1",
+  userAgent: "mr-hulu-client/0.1 (+https://github.com/dawit652/mr-hulu)",
   headers: {},
   fetch: (...args) => globalThis.fetch(...args),
   sleep: (ms, signal) => delay(ms, undefined, signal ? { signal } : {}),
@@ -116,7 +117,13 @@ export class HttpClient {
     let text: string;
     try {
       res = await this.options.fetch(url, {
-        headers: { Accept: "application/json", "User-Agent": this.options.userAgent, ...this.options.headers },
+        headers: {
+          Accept: "application/json",
+          // Explicit so it is the same over http and https (fetch's own default differs).
+          "Accept-Encoding": "gzip, deflate, br",
+          "User-Agent": this.options.userAgent,
+          ...this.options.headers,
+        },
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       text = await res.text();

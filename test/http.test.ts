@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it, vi } from "vitest";
+import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { brotliCompressSync, gzipSync } from "node:zlib";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_HTTP_OPTIONS,
   ForbiddenError,
   HttpClient,
   HuluClient,
@@ -76,6 +80,13 @@ describe("HttpClient.getJson", () => {
     const capped = setup([fail(), fail(), fail(), fail(), fail(), fail()], { maxRetries: 5 });
     await expect(capped.http.getJson("/x/")).rejects.toBeInstanceOf(ServerError);
     expect(capped.sleeps).toEqual([100, 200, 400, 800, 1_000]);
+  });
+
+  it("makes at most 3 attempts by default (1 try + 2 retries)", async () => {
+    const fail = () => json({}, 503);
+    const { http, fetch } = setup([fail(), fail(), fail(), fail()]);
+    await expect(http.getJson("/x/")).rejects.toBeInstanceOf(ServerError);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it("gives up after maxRetries and throws the last error", async () => {
@@ -167,6 +178,58 @@ describe("HttpClient.getJson", () => {
     const { http, sleeps } = setup([json({}), json({}), json({})], { minIntervalMs: 1_000, now: () => 0 });
     await Promise.all([http.getJson("/a/"), http.getJson("/b/"), http.getJson("/c/")]);
     expect(sleeps).toEqual([1_000, 2_000]);
+  });
+});
+
+/** Real fetch against a local server, to check what actually goes over the wire. No external traffic. */
+describe("HttpClient on the wire", () => {
+  let server: Server;
+  let baseUrl = "";
+  let seenHeaders: IncomingHttpHeaders = {};
+  const body = JSON.stringify({ ok: true });
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      seenHeaders = req.headers;
+      if (req.url === "/gzip/") {
+        res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip" }).end(gzipSync(body));
+      } else if (req.url === "/br/") {
+        res.writeHead(200, { "content-type": "application/json", "content-encoding": "br" }).end(brotliCompressSync(body));
+      } else if (req.url === "/stall/") {
+        // Headers arrive, then the body never finishes.
+        res.writeHead(200, { "content-type": "application/json" }).write('{"partial":');
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const client = (options: Partial<HttpClientOptions> = {}) => new HttpClient({ baseUrl, minIntervalMs: 0, ...options });
+
+  it("sends Accept, a fixed Accept-Encoding and an honest User-Agent with a contact URL", async () => {
+    await client().getJson("/gzip/");
+    expect(seenHeaders.accept).toBe("application/json");
+    expect(seenHeaders["accept-encoding"]).toBe("gzip, deflate, br");
+    expect(seenHeaders["user-agent"]).toBe(DEFAULT_HTTP_OPTIONS.userAgent);
+    expect(seenHeaders["user-agent"]).toMatch(/^mr-hulu-client\/\S+ \(\+https:\/\/\S+\)$/);
+  });
+
+  it("decodes gzip and brotli bodies", async () => {
+    const http = client();
+    await expect(http.getJson("/gzip/")).resolves.toMatchObject({ data: { ok: true } });
+    await expect(http.getJson("/br/")).resolves.toMatchObject({ data: { ok: true } });
+  });
+
+  it("times out when the body stalls after the headers arrive", async () => {
+    const err = await client({ timeoutMs: 100, maxRetries: 0 }).getJson("/stall/").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TimeoutError);
   });
 });
 

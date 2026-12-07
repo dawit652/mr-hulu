@@ -14,7 +14,7 @@ import { HuluClient, NotFoundError, RateLimitError } from "./src/hulu/index.js";
 
 const hulu = new HuluClient({
   timeoutMs: 10_000,
-  maxRetries: 3,
+  maxRetries: 2, // at most 3 attempts
   minIntervalMs: 1_000, // at most one request start per second from this client
   onRetry: ({ attempt, delayMs, error }) => console.warn(`retry ${attempt} in ${delayMs}ms`, error.message),
 });
@@ -38,11 +38,12 @@ try {
 | --- | --- | --- |
 | `locale` | `"en"` | Default `locale` query param; override per call. |
 | `timeoutMs` | `15000` | Per-attempt timeout, including reading the body. |
-| `maxRetries` | `3` | Retries for 429, 5xx, timeouts and network errors. |
+| `maxRetries` | `2` | Retries after the first attempt (so at most 3 attempts) for 429, 5xx, timeouts and network errors. |
 | `retryBaseDelayMs` / `retryMaxDelayMs` | `1000` / `30000` | Exponential backoff with jitter (50–100% of `base * 2^n`, capped). |
 | `maxRetryAfterMs` | `120000` | A 429 asking to wait longer than this is thrown, not waited out. |
 | `minIntervalMs` | `1000` | Minimum gap between request starts, shared by concurrent calls. |
-| `userAgent`, `headers` | | Sent with every request. |
+| `userAgent` | `mr-hulu-client/0.1 (+https://github.com/dawit652/mr-hulu)` | Honest client name plus a contact URL. |
+| `headers` | | Extra headers sent with every request, on top of the defaults `Accept: application/json` and `Accept-Encoding: gzip, deflate, br`. |
 | `onRetry` | | Called before each retry sleep. |
 
 ## Errors
