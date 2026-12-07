@@ -45,7 +45,7 @@ try {
 | `userAgent` | `mr-hulu-client/0.1 (+https://github.com/dawit652/mr-hulu)` | Honest client name plus a contact URL. |
 | `headers` | | Extra headers sent with every request, on top of the defaults `Accept: application/json` and `Accept-Encoding: gzip, deflate, br`. |
 | `onRetry` | | Called before each retry sleep. |
-| `onWarning` | `console.warn` | Called for each market `getMatch` skipped as invalid, with its path and raw ids. |
+| `onWarning` | `console.warn` | Called for each market (`getMatch`) or config entry (`getConfig`) skipped as invalid, with its path and raw ids. |
 
 ## Errors
 
@@ -59,12 +59,14 @@ All errors extend `HuluApiError` and carry the request `url`.
 | `ServerError` | 5xx | Yes |
 | `TimeoutError` | exceeded `timeoutMs` | Yes |
 | `NetworkError` | DNS, TLS, connection reset | Yes |
-| `ValidationError` | body is not JSON, fails the schema outside the markets, or every market fails; `issues` gives each failing path | No |
+| `ValidationError` | body is not JSON, fails the schema outside the lists of markets or config entries, or every entry of one such list fails; `issues` gives each failing path | No |
 | `HttpError` | any other non-2xx | No |
 
 Cancelling via `signal` rejects with your abort reason and never retries.
 
-A single invalid market does not fail `getMatch`: that market is dropped whole (a market missing an outcome would show misleading odds), the rest are returned, and `onWarning` receives `{ path, marketId, outcomeId, message }`, e.g. `market_instances[3].outcome_instances[0].odds`.
+A single invalid market does not fail `getMatch`: that market is dropped whole (a market missing an outcome would show misleading odds), the rest are returned, and `onWarning` receives `{ type: "skipped_market", path, marketId, outcomeId, message }`, e.g. `market_instances[3].outcome_instances[0].odds`.
+
+Likewise, one invalid entry in any config list (sport types, categories, tournaments, market groups, market or outcome templates) does not fail `getConfig`: it is dropped and `onWarning` receives `{ type: "skipped_config_item", path, itemId, message }`, e.g. `market_templates[12].display_layout`.
 
 ## Fixtures and tests
 

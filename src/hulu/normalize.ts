@@ -1,9 +1,15 @@
 import { z } from "zod";
 import { ValidationError } from "./errors.js";
 import {
+  RawCategorySchema,
   RawConfigSchema,
   RawEventSchema,
+  RawMarketGroupSchema,
   RawMarketSchema,
+  RawMarketTemplateSchema,
+  RawOutcomeTemplateSchema,
+  RawSportTypeSchema,
+  RawTournamentSchema,
   type RawConfig,
   type RawEvent,
   type RawMarket,
@@ -15,13 +21,14 @@ import type {
   Market,
   Match,
   Outcome,
-  SkippedMarketWarning,
+  ParseWarning,
+  SkippedConfigItemWarning,
   SportConfig,
 } from "./types.js";
 
 export interface ParseOptions {
-  /** Called once per skipped market. Defaults to console.warn so dropped data is never silent. */
-  onWarning?: (warning: SkippedMarketWarning) => void;
+  /** Called once per skipped market or config entry. Defaults to console.warn so dropped data is never silent. */
+  onWarning?: (warning: ParseWarning) => void;
 }
 
 /**
@@ -35,8 +42,13 @@ export function parseMatch(json: unknown, source = "match", options: ParseOption
   return normalizeMatch(validate(RawEventSchema, json, source), source, options);
 }
 
-export function parseConfig(json: unknown, source = "config"): SportConfig {
-  return normalizeConfig(validate(RawConfigSchema, json, source));
+/**
+ * Validates and normalizes the config. An entry of any list (sport types,
+ * categories, tournaments, market groups, market or outcome templates) that
+ * fails validation is skipped and reported via `onWarning`.
+ */
+export function parseConfig(json: unknown, source = "config", options: ParseOptions = {}): SportConfig {
+  return normalizeConfig(validate(RawConfigSchema, json, source), source, options);
 }
 
 function validate<S extends z.ZodType>(schema: S, json: unknown, source: string): z.output<S> {
@@ -80,59 +92,72 @@ export function normalizeMatch(raw: RawEvent, source = "match", options: ParseOp
 }
 
 /**
- * Validates markets one at a time. A market is skipped whole when its own
- * fields or any of its outcomes are invalid: a market missing an outcome
- * would show misleading odds.
- *
- * If every market fails, that is a change in the payload's shape rather than
- * one stray item (the null expiry_utc case was exactly this), so it throws
- * instead of quietly returning a match with no markets.
+ * A market is skipped whole when its own fields or any of its outcomes are
+ * invalid: a market missing an outcome would show misleading odds.
  */
-function parseMarkets(
-  items: unknown[],
-  source: string,
-  onWarning: (warning: SkippedMarketWarning) => void,
-): Market[] {
-  const markets: Market[] = [];
-  const warnings: SkippedMarketWarning[] = [];
-  const issues: z.core.$ZodIssue[] = [];
-
-  items.forEach((item, index) => {
-    const result = RawMarketSchema.safeParse(item);
-    if (result.success) {
-      markets.push(normalizeMarket(result.data));
-      return;
-    }
-    const itemIssues = result.error.issues.map((issue) => ({
-      ...issue,
-      path: ["market_instances", index, ...issue.path],
-    })) as z.core.$ZodIssue[];
-    issues.push(...itemIssues);
-    const first = itemIssues[0]!;
-    warnings.push({
+function parseMarkets(items: unknown[], source: string, onWarning: (warning: ParseWarning) => void): Market[] {
+  const { valid, failures } = validateEach(RawMarketSchema, items, "market_instances", source);
+  for (const { item, issues } of failures) {
+    const first = issues[0]!;
+    onWarning({
       type: "skipped_market",
       source,
       path: formatPath(first.path),
       message: first.message,
       marketId: idOf(item),
       outcomeId: outcomeIdAt(item, first.path),
-      issueCount: itemIssues.length,
+      issueCount: issues.length,
     });
-  });
-
-  if (items.length > 0 && markets.length === 0) {
-    throw new ValidationError(
-      `Every market from ${source} failed validation (${items.length}); first at ${warnings[0]!.path}: ${warnings[0]!.message}`,
-      source,
-      issues,
-    );
   }
-  warnings.forEach(onWarning);
-  return markets;
+  return valid.map(normalizeMarket);
 }
 
-function warnToConsole(warning: SkippedMarketWarning): void {
-  console.warn("[hulu] skipped invalid market", warning);
+interface ItemFailure {
+  item: unknown;
+  /** Paths already prefixed with `field[index]`. */
+  issues: z.core.$ZodIssue[];
+}
+
+/**
+ * Checks each entry of a list on its own, so one bad entry cannot sink the
+ * payload. If every entry fails, that is a change in the payload's shape
+ * rather than one stray item (the null expiry_utc case was exactly this), so
+ * it throws instead of quietly returning an empty list.
+ */
+function validateEach<S extends z.ZodType>(
+  schema: S,
+  items: unknown[],
+  field: string,
+  source: string,
+): { valid: z.output<S>[]; failures: ItemFailure[] } {
+  const valid: z.output<S>[] = [];
+  const failures: ItemFailure[] = [];
+  items.forEach((item, index) => {
+    const result = schema.safeParse(item);
+    if (result.success) {
+      valid.push(result.data);
+      return;
+    }
+    const issues = result.error.issues.map((issue) => ({
+      ...issue,
+      path: [field, index, ...issue.path],
+    })) as z.core.$ZodIssue[];
+    failures.push({ item, issues });
+  });
+
+  if (items.length > 0 && valid.length === 0) {
+    const first = failures[0]!.issues[0]!;
+    throw new ValidationError(
+      `Every ${field} entry from ${source} failed validation (${items.length}); first at ${formatPath(first.path)}: ${first.message}`,
+      source,
+      failures.flatMap((failure) => failure.issues),
+    );
+  }
+  return { valid, failures };
+}
+
+function warnToConsole(warning: ParseWarning): void {
+  console.warn(`[hulu] skipped invalid ${warning.type === "skipped_market" ? "market" : "config entry"}`, warning);
 }
 
 /** ["market_instances", 3, "outcome_instances", 0, "odds"] -> "market_instances[3].outcome_instances[0].odds" */
@@ -143,9 +168,10 @@ function formatPath(path: readonly PropertyKey[]): string {
   );
 }
 
-function idOf(value: unknown): number | string | null {
-  if (typeof value !== "object" || value === null || !("id" in value)) return null;
-  return typeof value.id === "number" || typeof value.id === "string" ? value.id : null;
+function idOf(value: unknown, key = "id"): number | string | null {
+  if (typeof value !== "object" || value === null || !(key in value)) return null;
+  const id = (value as Record<string, unknown>)[key];
+  return typeof id === "number" || typeof id === "string" ? id : null;
 }
 
 /** The outcome id when the path points inside market_instances[i].outcome_instances[j]. */
@@ -212,9 +238,34 @@ function isHomeAway(value: unknown): value is HomeAway {
   );
 }
 
-export function normalizeConfig(raw: RawConfig): SportConfig {
+export function normalizeConfig(raw: RawConfig, source = "config", options: ParseOptions = {}): SportConfig {
+  // Validate every list before reporting anything, so a throw is never preceded by partial warnings.
+  const warnings: SkippedConfigItemWarning[] = [];
+  const each = <S extends z.ZodType>(schema: S, items: unknown[], field: string): z.output<S>[] => {
+    const { valid, failures } = validateEach(schema, items, field, source);
+    for (const { item, issues } of failures) {
+      const first = issues[0]!;
+      warnings.push({
+        type: "skipped_config_item",
+        source,
+        path: formatPath(first.path),
+        message: first.message,
+        itemId: idOf(item) ?? idOf(item, "key"),
+        issueCount: issues.length,
+      });
+    }
+    return valid;
+  };
+  const sportTypes = each(RawSportTypeSchema, raw.sport_types, "sport_types");
+  const categories = each(RawCategorySchema, raw.categories, "categories");
+  const tournaments = each(RawTournamentSchema, raw.tournaments, "tournaments");
+  const marketGroups = each(RawMarketGroupSchema, raw.market_groups, "market_groups");
+  const marketTemplates = each(RawMarketTemplateSchema, raw.market_templates, "market_templates");
+  const outcomeTemplates = each(RawOutcomeTemplateSchema, raw.outcome_templates, "outcome_templates");
+  warnings.forEach(options.onWarning ?? warnToConsole);
+
   return {
-    sportTypes: raw.sport_types.map((s) => ({
+    sportTypes: sportTypes.map((s) => ({
       id: s.id,
       name: s.name,
       isActive: s.is_active,
@@ -224,7 +275,7 @@ export function normalizeConfig(raw: RawConfig): SportConfig {
       prematchEventCount: s.prematch_event_count,
       liveEventCount: s.live_event_count,
     })),
-    categories: raw.categories.map((c) => ({
+    categories: categories.map((c) => ({
       id: c.id,
       name: c.name,
       sportTypeId: c.sport_type_id,
@@ -234,7 +285,7 @@ export function normalizeConfig(raw: RawConfig): SportConfig {
       prematchEventCount: c.prematch_event_count,
       liveEventCount: c.live_event_count,
     })),
-    tournaments: raw.tournaments.map((t) => ({
+    tournaments: tournaments.map((t) => ({
       id: t.id,
       name: t.name,
       categoryId: t.category_id,
@@ -245,13 +296,13 @@ export function normalizeConfig(raw: RawConfig): SportConfig {
       prematchEventCount: t.prematch_event_count,
       liveEventCount: t.live_event_count,
     })),
-    marketGroups: raw.market_groups.map((g) => ({
+    marketGroups: marketGroups.map((g) => ({
       key: g.key,
       name: g.name,
       order: g.order,
       isDerived: g.is_derived,
     })),
-    marketTemplates: raw.market_templates.map((m) => ({
+    marketTemplates: marketTemplates.map((m) => ({
       id: m.id,
       externalId: m.external_market_id,
       name: m.name,
@@ -265,7 +316,7 @@ export function normalizeConfig(raw: RawConfig): SportConfig {
       isActive: m.is_active,
       isMainMarket: m.is_main_market,
     })),
-    outcomeTemplates: raw.outcome_templates.map((o) => ({
+    outcomeTemplates: outcomeTemplates.map((o) => ({
       id: o.id,
       externalId: o.external_outcome_id,
       marketTemplateId: o.market_template_id,

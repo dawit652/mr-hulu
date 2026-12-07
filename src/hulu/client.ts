@@ -23,7 +23,8 @@ export interface CallOptions {
  * Every method throws a HuluApiError subclass on failure: ForbiddenError,
  * NotFoundError, RateLimitError, ServerError, TimeoutError, NetworkError or
  * ValidationError. Retryable ones have already been retried per the options.
- * getMatch skips individual invalid markets and reports them via `onWarning`.
+ * getMatch and getConfig skip individual invalid markets or config entries and
+ * report them via `onWarning`.
  */
 export class HuluClient {
   readonly http: HttpClient;
@@ -43,7 +44,7 @@ export class HuluClient {
 
   async getConfig(options: CallOptions = {}): Promise<SportConfig> {
     const res = await this.getConfigResponse(options);
-    return parseConfig(res.data, res.url);
+    return parseConfig(res.data, res.url, this.parseOptions);
   }
 
   /** Unvalidated response, including the raw body text. Used for saving fixtures. */

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { ValidationError, parseConfig, parseMatch, type SkippedMarketWarning } from "../src/hulu/index.js";
+import { ValidationError, parseConfig, parseMatch, type ParseWarning } from "../src/hulu/index.js";
 
 const fixture = (name: string): any =>
   JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), "utf8"));
@@ -65,7 +65,7 @@ describe("parseMatch", () => {
   it("skips only a market with malformed odds, warning with the exact path and raw ids", () => {
     const broken = structuredClone(raw);
     broken.market_instances[3].outcome_instances[0].odds = "N/A";
-    const warnings: SkippedMarketWarning[] = [];
+    const warnings: ParseWarning[] = [];
     const match = parseMatch(broken, "https://example.test/match", { onWarning: (w) => warnings.push(w) });
 
     expect(match.markets).toHaveLength(raw.market_instances.length - 1);
@@ -86,7 +86,7 @@ describe("parseMatch", () => {
   it("skips a market that is not even an object, reporting a null id", () => {
     const broken = structuredClone(raw);
     broken.market_instances[5] = "garbage";
-    const warnings: SkippedMarketWarning[] = [];
+    const warnings: ParseWarning[] = [];
     const match = parseMatch(broken, "match", { onWarning: (w) => warnings.push(w) });
     expect(match.markets).toHaveLength(raw.market_instances.length - 1);
     expect(warnings).toMatchObject([{ path: "market_instances[5]", marketId: null, outcomeId: null }]);
@@ -141,7 +141,7 @@ describe("parseMatch", () => {
   it("skips a market whose expiry_utc is neither null nor a datetime, with no outcome id", () => {
     const broken = structuredClone(raw);
     broken.market_instances[0].expiry_utc = "soon";
-    const warnings: SkippedMarketWarning[] = [];
+    const warnings: ParseWarning[] = [];
     const match = parseMatch(broken, "match", { onWarning: (w) => warnings.push(w) });
     expect(match.markets[0]?.id).toBe(raw.market_instances[1].id);
     expect(warnings).toMatchObject([
@@ -178,6 +178,71 @@ describe("parseConfig", () => {
 
   it("rejects a payload whose arrays are the wrong type", () => {
     expect(() => parseConfig({ ...raw, tournaments: "nope" })).toThrow(ValidationError);
+  });
+
+  it("skips only an invalid market template, warning with its exact path and id", () => {
+    const broken = structuredClone(raw);
+    broken.market_templates[12].display_layout = 5;
+    const warnings: ParseWarning[] = [];
+    const config = parseConfig(broken, "https://example.test/config", { onWarning: (w) => warnings.push(w) });
+
+    expect(config.marketTemplates).toHaveLength(raw.market_templates.length - 1);
+    expect(config.marketTemplates.map((t) => t.id)).not.toContain(raw.market_templates[12].id);
+    expect(warnings).toEqual([
+      {
+        type: "skipped_config_item",
+        source: "https://example.test/config",
+        path: "market_templates[12].display_layout",
+        message: expect.any(String),
+        itemId: raw.market_templates[12].id,
+        issueCount: 1,
+      },
+    ]);
+  });
+
+  it("skips invalid entries in every list, using `key` as the id for market groups", () => {
+    const broken = structuredClone(raw);
+    broken.outcome_templates[0].name = null;
+    broken.tournaments[3].category_id = "x";
+    broken.market_groups[2].is_derived = "no";
+    const warnings: ParseWarning[] = [];
+    const config = parseConfig(broken, "config", { onWarning: (w) => warnings.push(w) });
+
+    expect(config.outcomeTemplates).toHaveLength(raw.outcome_templates.length - 1);
+    expect(config.tournaments).toHaveLength(raw.tournaments.length - 1);
+    expect(config.marketGroups).toHaveLength(raw.market_groups.length - 1);
+    expect(warnings).toMatchObject([
+      { path: "tournaments[3].category_id", itemId: raw.tournaments[3].id },
+      { path: "market_groups[2].is_derived", itemId: raw.market_groups[2].key },
+      { path: "outcome_templates[0].name", itemId: raw.outcome_templates[0].id },
+    ]);
+  });
+
+  it("throws, without partial warnings, when every entry of one list fails", () => {
+    const broken = structuredClone(raw);
+    for (const template of broken.market_templates) delete template.name;
+    broken.tournaments[3].category_id = "x"; // would be a warning, but the throw wins
+    const onWarning = vi.fn();
+    const err = catchError(() => parseConfig(broken, "config", { onWarning })) as ValidationError;
+    expect(err).toBeInstanceOf(ValidationError);
+    expect(err.message).toContain("market_templates[0].name");
+    expect(err.issues).toHaveLength(raw.market_templates.length);
+    expect(onWarning).not.toHaveBeenCalled();
+  });
+
+  it("warns through console.warn when no onWarning is given", () => {
+    const broken = structuredClone(raw);
+    broken.market_templates[12].display_layout = 5;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      parseConfig(broken);
+      expect(warn).toHaveBeenCalledWith(
+        "[hulu] skipped invalid config entry",
+        expect.objectContaining({ path: "market_templates[12].display_layout" }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

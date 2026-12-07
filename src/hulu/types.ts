@@ -74,6 +74,22 @@ export interface SkippedMarketWarning {
   issueCount: number;
 }
 
+/** Reported when parseConfig drops one entry of a list (sport types, templates, ...) that failed validation. */
+export interface SkippedConfigItemWarning {
+  type: "skipped_config_item";
+  /** Request URL, or the label passed to parseConfig. */
+  source: string;
+  /** Zod path of the first problem, e.g. "market_templates[12].display_layout". */
+  path: string;
+  message: string;
+  /** Raw id of the skipped entry (`key` for market groups), if it had a usable one. */
+  itemId: number | string | null;
+  /** How many problems this entry had in total. */
+  issueCount: number;
+}
+
+export type ParseWarning = SkippedMarketWarning | SkippedConfigItemWarning;
+
 export interface Match {
   id: number;
   externalId: string;

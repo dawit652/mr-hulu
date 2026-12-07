@@ -142,13 +142,14 @@ export const RawOutcomeTemplateSchema = z.object({
   order: z.number(),
 });
 
+/** Each list's entries are checked against their own schema in parseConfig, so one bad entry cannot sink the config. */
 export const RawConfigSchema = z.object({
-  sport_types: z.array(RawSportTypeSchema),
-  categories: z.array(RawCategorySchema),
-  tournaments: z.array(RawTournamentSchema),
-  market_groups: z.array(RawMarketGroupSchema),
-  market_templates: z.array(RawMarketTemplateSchema),
-  outcome_templates: z.array(RawOutcomeTemplateSchema),
+  sport_types: z.array(z.unknown()),
+  categories: z.array(z.unknown()),
+  tournaments: z.array(z.unknown()),
+  market_groups: z.array(z.unknown()),
+  market_templates: z.array(z.unknown()),
+  outcome_templates: z.array(z.unknown()),
   display: z.object({ league_label: z.string() }).partial().default({}),
 });
 

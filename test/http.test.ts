@@ -302,4 +302,21 @@ describe("HuluClient", () => {
       path: "market_instances[3].outcome_instances[0].odds",
     });
   });
+
+  it("passes skipped config-entry warnings to onWarning, tagged with the request URL", async () => {
+    const broken = JSON.parse(readFileSync(new URL("../fixtures/config.json", import.meta.url), "utf8"));
+    broken.market_templates[12].display_layout = 5;
+    const fetch = vi.fn(async () => new Response(JSON.stringify(broken)));
+    const onWarning = vi.fn();
+    const hulu = new HuluClient({ minIntervalMs: 0, fetch: fetch as typeof globalThis.fetch, onWarning });
+
+    const config = await hulu.getConfig();
+    expect(config.marketTemplates).toHaveLength(broken.market_templates.length - 1);
+    expect(onWarning).toHaveBeenCalledTimes(1);
+    expect(onWarning.mock.calls[0]?.[0]).toMatchObject({
+      type: "skipped_config_item",
+      source: "https://api.hulusport.com/player/sport/config/?locale=en",
+      path: "market_templates[12].display_layout",
+    });
+  });
 });
