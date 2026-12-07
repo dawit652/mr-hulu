@@ -35,6 +35,8 @@ interface Result {
 const check = (ok: boolean, text: string): Check => ({ ok, text });
 const ms = (value: number) => `${value.toFixed(1)} ms`;
 const quiet = () => {};
+/** Starts are timed inside the guard fetch, a few microseconds after the limiter decides; allow for that. */
+const MEASUREMENT_SLACK_MS = 1;
 
 /** fetch that only ever talks to 127.0.0.1, recording when each request started (performance.now()). */
 function localOnly(starts: number[] = []): typeof fetch {
@@ -91,7 +93,7 @@ const stampede = () =>
       title: `Stampede: ${clientCount} separately created clients, ${calls} concurrent calls, ${interval} ms floor`,
       checks: [
         check(server.requests.length === calls, `${server.requests.length} requests reached the server (expected ${calls})`),
-        check(gap >= interval, `closest two request starts: ${ms(gap)} apart (floor ${interval} ms)`),
+        check(gap >= interval - MEASUREMENT_SLACK_MS, `closest two request starts: ${ms(gap)} apart (floor ${interval} ms, ${MEASUREMENT_SLACK_MS} ms measurement slack)`),
       ],
       notes: [
         `sustained ${rate.toFixed(2)} req/s against a cap of ${(1000 / interval).toFixed(0)} req/s; took ${(elapsed / 1000).toFixed(1)} s`,
@@ -318,7 +320,7 @@ const productionDefaults = () =>
       title: `Production defaults in real time: ${calls} concurrent calls, 150-250 ms server latency`,
       checks: [
         check(server.requests.length === calls, `${server.requests.length} requests reached the server (expected ${calls})`),
-        check(gap >= 1000, `closest two request starts: ${ms(gap)} apart (floor 1000 ms)`),
+        check(gap >= 1000 - MEASUREMENT_SLACK_MS, `closest two request starts: ${ms(gap)} apart (floor 1000 ms, ${MEASUREMENT_SLACK_MS} ms measurement slack)`),
       ],
       notes: [],
     };

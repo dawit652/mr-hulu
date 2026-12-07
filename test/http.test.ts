@@ -208,45 +208,77 @@ describe("HttpClient.getJson", () => {
     await expect(http.getJson("/x/")).rejects.toBeInstanceOf(ValidationError);
   });
 
-  it("spaces request starts by minIntervalMs, even when called concurrently", async () => {
-    const { http, sleeps } = setup([json({}), json({}), json({})], { minIntervalMs: 1_000, now: () => 0 });
-    await Promise.all([http.getJson("/a/"), http.getJson("/b/"), http.getJson("/c/")]);
-    expect(sleeps).toEqual([1_000, 2_000]);
-  });
-
-  // Each test below uses its own made-up origin, because the default limiter is shared per origin process-wide.
-  const spaced = (baseUrl: string, sleeps: number[], extra: Partial<HttpClientOptions> = {}) => ({
+  // Spacing tests run on fake timers from t=0 and record when each request actually started.
+  // Each uses its own made-up origin, because the default limiter is shared per origin process-wide.
+  const spaced = (baseUrl: string, startedAt: number[], extra: Partial<HttpClientOptions> = {}) => ({
     baseUrl,
     minIntervalMs: 1_000,
-    now: () => 0,
-    sleep: async (ms: number) => void sleeps.push(ms),
-    fetch: (async () => json({})) as typeof globalThis.fetch,
+    now: () => Date.now(),
+    sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    fetch: (async () => {
+      startedAt.push(Date.now());
+      return json({});
+    }) as typeof globalThis.fetch,
     ...extra,
+  });
+  const onFakeTime = async (calls: () => Promise<unknown>[]) => {
+    vi.useFakeTimers({ now: 0 });
+    try {
+      const all = Promise.all(calls());
+      await vi.advanceTimersByTimeAsync(10_000);
+      await all;
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it("spaces request starts by minIntervalMs, even when called concurrently", async () => {
+    const startedAt: number[] = [];
+    const http = new HttpClient(spaced("https://spacing.test", startedAt, { limiter: new RateLimiter() }));
+    await onFakeTime(() => [http.getJson("/a/"), http.getJson("/b/"), http.getJson("/c/")]);
+    expect(startedAt).toEqual([0, 1_000, 2_000]);
+  });
+
+  it("never starts two requests closer than minIntervalMs, even when a timer fires late", async () => {
+    const startedAt: number[] = [];
+    let late = 30; // the first wait overruns, as when the event loop is busy parsing a response
+    const http = new HttpClient(
+      spaced("https://strict-spacing.test", startedAt, {
+        limiter: new RateLimiter(),
+        sleep: (ms: number) => {
+          const overrun = late;
+          late = 0;
+          return new Promise<void>((resolve) => setTimeout(resolve, ms + overrun));
+        },
+      }),
+    );
+    await onFakeTime(() => [http.getJson("/a/"), http.getJson("/b/"), http.getJson("/c/")]);
+    expect(startedAt).toEqual([0, 1_030, 2_030]);
   });
 
   it("shares one start budget across separately created clients for the same API", async () => {
-    const sleeps: number[] = [];
-    const a = new HuluClient(spaced("https://shared-budget.test", sleeps));
-    const b = new HuluClient(spaced("https://shared-budget.test", sleeps));
-    await Promise.all([a.getConfigResponse(), b.getConfigResponse(), a.getMatchResponse(1)]);
-    expect(sleeps).toEqual([1_000, 2_000]);
+    const startedAt: number[] = [];
+    const a = new HuluClient(spaced("https://shared-budget.test", startedAt));
+    const b = new HuluClient(spaced("https://shared-budget.test", startedAt));
+    await onFakeTime(() => [a.getConfigResponse(), b.getConfigResponse(), a.getMatchResponse(1)]);
+    expect(startedAt).toEqual([0, 1_000, 2_000]);
   });
 
   it("keeps a separate budget for each API origin", async () => {
-    const sleeps: number[] = [];
-    const one = new HttpClient(spaced("https://budget-one.test", sleeps));
-    const two = new HttpClient(spaced("https://budget-two.test", sleeps));
-    await Promise.all([one.getJson("/x/"), two.getJson("/x/")]);
-    expect(sleeps).toEqual([]);
+    const startedAt: number[] = [];
+    const one = new HttpClient(spaced("https://budget-one.test", startedAt));
+    const two = new HttpClient(spaced("https://budget-two.test", startedAt));
+    await onFakeTime(() => [one.getJson("/x/"), two.getJson("/x/")]);
+    expect(startedAt).toEqual([0, 0]);
   });
 
   it("uses an explicitly passed limiter, e.g. to share one budget across origins", async () => {
-    const sleeps: number[] = [];
+    const startedAt: number[] = [];
     const limiter = new RateLimiter();
-    const one = new HttpClient(spaced("https://budget-three.test", sleeps, { limiter }));
-    const two = new HttpClient(spaced("https://budget-four.test", sleeps, { limiter }));
-    await Promise.all([one.getJson("/x/"), two.getJson("/x/")]);
-    expect(sleeps).toEqual([1_000]);
+    const one = new HttpClient(spaced("https://budget-three.test", startedAt, { limiter }));
+    const two = new HttpClient(spaced("https://budget-four.test", startedAt, { limiter }));
+    await onFakeTime(() => [one.getJson("/x/"), two.getJson("/x/")]);
+    expect(startedAt).toEqual([0, 1_000]);
   });
 });
 

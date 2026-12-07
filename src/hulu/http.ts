@@ -98,7 +98,8 @@ export const DEFAULT_HTTP_OPTIONS: HttpClientOptions = {
   headers: {},
   fetch: (...args) => globalThis.fetch(...args),
   sleep: (ms, signal) => delay(ms, undefined, signal ? { signal } : {}),
-  now: () => Date.now(),
+  // High resolution, so spacing holds below a millisecond.
+  now: () => performance.timeOrigin + performance.now(),
   random: Math.random,
 };
 
@@ -109,12 +110,26 @@ export const DEFAULT_HTTP_OPTIONS: HttpClientOptions = {
  */
 export class RateLimiter {
   private nextSlotAt = 0;
+  private lastStartAt = -Infinity;
 
   /** Reserves the next start slot and returns how long to wait for it (0 = start now). */
   reserve(now: number, intervalMs: number): number {
     const startAt = Math.max(now, this.nextSlotAt);
     this.nextSlotAt = startAt + intervalMs;
     return startAt - now;
+  }
+
+  /**
+   * Call when a reserved slot comes up. Records the start and returns 0 if the
+   * previous start was at least `intervalMs` ago; otherwise returns how much
+   * longer to wait. Timers can fire late (for example while a response is being
+   * parsed), so reserved slots alone do not guarantee the spacing.
+   */
+  tryStart(now: number, intervalMs: number): number {
+    const earliest = this.lastStartAt + intervalMs;
+    if (now < earliest) return earliest - now;
+    this.lastStartAt = now;
+    return 0;
   }
 }
 
@@ -265,8 +280,12 @@ export class HttpClient {
   private async throttle(signal: AbortSignal | undefined): Promise<void> {
     const { minIntervalMs } = this.options;
     if (minIntervalMs <= 0) return;
-    const waitMs = this.limiter.reserve(this.options.now(), minIntervalMs);
-    if (waitMs > 0) await this.options.sleep(waitMs, signal);
+    let waitMs = this.limiter.reserve(this.options.now(), minIntervalMs);
+    for (;;) {
+      if (waitMs > 0) await this.options.sleep(waitMs, signal);
+      waitMs = this.limiter.tryStart(this.options.now(), minIntervalMs);
+      if (waitMs <= 0) return;
+    }
   }
 
   /** Returns undefined when the server asks us to wait longer than we are willing to. */
