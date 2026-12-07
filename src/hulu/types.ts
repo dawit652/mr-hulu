@@ -58,6 +58,22 @@ export interface Market {
   outcomes: Outcome[];
 }
 
+/** Reported when parseMatch drops one market that failed validation. */
+export interface SkippedMarketWarning {
+  type: "skipped_market";
+  /** Request URL, or the label passed to parseMatch. */
+  source: string;
+  /** Zod path of the first problem, e.g. "market_instances[3].outcome_instances[0].odds". */
+  path: string;
+  message: string;
+  /** Raw id of the skipped market, if it had a usable one. */
+  marketId: number | string | null;
+  /** Raw id of the outcome the problem is in, if it is in one. */
+  outcomeId: number | string | null;
+  /** How many problems this market had in total. */
+  issueCount: number;
+}
+
 export interface Match {
   id: number;
   externalId: string;

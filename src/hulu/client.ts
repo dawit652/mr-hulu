@@ -1,5 +1,5 @@
 import { HttpClient, type HttpClientOptions, type JsonResponse } from "./http.js";
-import { parseConfig, parseMatch } from "./normalize.js";
+import { parseConfig, parseMatch, type ParseOptions } from "./normalize.js";
 import type { Match, SportConfig } from "./types.js";
 
 export const endpoints = {
@@ -7,7 +7,7 @@ export const endpoints = {
   config: "/player/sport/config/",
 } as const;
 
-export interface HuluClientOptions extends Partial<HttpClientOptions> {
+export interface HuluClientOptions extends Partial<HttpClientOptions>, ParseOptions {
   /** Default `locale` query parameter. */
   locale?: string;
 }
@@ -23,19 +23,22 @@ export interface CallOptions {
  * Every method throws a HuluApiError subclass on failure: ForbiddenError,
  * NotFoundError, RateLimitError, ServerError, TimeoutError, NetworkError or
  * ValidationError. Retryable ones have already been retried per the options.
+ * getMatch skips individual invalid markets and reports them via `onWarning`.
  */
 export class HuluClient {
   readonly http: HttpClient;
   private readonly locale: string;
+  private readonly parseOptions: ParseOptions;
 
-  constructor({ locale = "en", ...httpOptions }: HuluClientOptions = {}) {
+  constructor({ locale = "en", onWarning, ...httpOptions }: HuluClientOptions = {}) {
     this.http = new HttpClient(httpOptions);
     this.locale = locale;
+    this.parseOptions = onWarning ? { onWarning } : {};
   }
 
   async getMatch(id: number, options: CallOptions = {}): Promise<Match> {
     const res = await this.getMatchResponse(id, options);
-    return parseMatch(res.data, res.url);
+    return parseMatch(res.data, res.url, this.parseOptions);
   }
 
   async getConfig(options: CallOptions = {}): Promise<SportConfig> {

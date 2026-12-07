@@ -3,19 +3,36 @@ import { ValidationError } from "./errors.js";
 import {
   RawConfigSchema,
   RawEventSchema,
+  RawMarketSchema,
   type RawConfig,
   type RawEvent,
   type RawMarket,
   type RawOutcome,
 } from "./schemas.js";
-import type { Competitor, HomeAway, Market, Match, Outcome, SportConfig } from "./types.js";
+import type {
+  Competitor,
+  HomeAway,
+  Market,
+  Match,
+  Outcome,
+  SkippedMarketWarning,
+  SportConfig,
+} from "./types.js";
+
+export interface ParseOptions {
+  /** Called once per skipped market. Defaults to console.warn so dropped data is never silent. */
+  onWarning?: (warning: SkippedMarketWarning) => void;
+}
 
 /**
  * Validates and normalizes a match payload. `source` (usually the request URL)
- * is attached to any ValidationError so failures are traceable.
+ * is attached to any ValidationError or warning so failures are traceable.
+ *
+ * A market that fails validation is skipped and reported via `onWarning`; the
+ * rest are returned. Problems outside the markets still throw ValidationError.
  */
-export function parseMatch(json: unknown, source = "match"): Match {
-  return normalizeMatch(validate(RawEventSchema, json, source));
+export function parseMatch(json: unknown, source = "match", options: ParseOptions = {}): Match {
+  return normalizeMatch(validate(RawEventSchema, json, source), source, options);
 }
 
 export function parseConfig(json: unknown, source = "config"): SportConfig {
@@ -34,7 +51,7 @@ function validate<S extends z.ZodType>(schema: S, json: unknown, source: string)
   return result.data;
 }
 
-export function normalizeMatch(raw: RawEvent): Match {
+export function normalizeMatch(raw: RawEvent, source = "match", options: ParseOptions = {}): Match {
   return {
     id: raw.id,
     externalId: raw.external_event_id,
@@ -58,8 +75,86 @@ export function normalizeMatch(raw: RawEvent): Match {
     marketCount: raw.market_count,
     outcomeCount: raw.outcome_count,
     lastMessageAt: new Date(raw.last_message_timestamp),
-    markets: raw.market_instances.map(normalizeMarket),
+    markets: parseMarkets(raw.market_instances, source, options.onWarning ?? warnToConsole),
   };
+}
+
+/**
+ * Validates markets one at a time. A market is skipped whole when its own
+ * fields or any of its outcomes are invalid: a market missing an outcome
+ * would show misleading odds.
+ *
+ * If every market fails, that is a change in the payload's shape rather than
+ * one stray item (the null expiry_utc case was exactly this), so it throws
+ * instead of quietly returning a match with no markets.
+ */
+function parseMarkets(
+  items: unknown[],
+  source: string,
+  onWarning: (warning: SkippedMarketWarning) => void,
+): Market[] {
+  const markets: Market[] = [];
+  const warnings: SkippedMarketWarning[] = [];
+  const issues: z.core.$ZodIssue[] = [];
+
+  items.forEach((item, index) => {
+    const result = RawMarketSchema.safeParse(item);
+    if (result.success) {
+      markets.push(normalizeMarket(result.data));
+      return;
+    }
+    const itemIssues = result.error.issues.map((issue) => ({
+      ...issue,
+      path: ["market_instances", index, ...issue.path],
+    })) as z.core.$ZodIssue[];
+    issues.push(...itemIssues);
+    const first = itemIssues[0]!;
+    warnings.push({
+      type: "skipped_market",
+      source,
+      path: formatPath(first.path),
+      message: first.message,
+      marketId: idOf(item),
+      outcomeId: outcomeIdAt(item, first.path),
+      issueCount: itemIssues.length,
+    });
+  });
+
+  if (items.length > 0 && markets.length === 0) {
+    throw new ValidationError(
+      `Every market from ${source} failed validation (${items.length}); first at ${warnings[0]!.path}: ${warnings[0]!.message}`,
+      source,
+      issues,
+    );
+  }
+  warnings.forEach(onWarning);
+  return markets;
+}
+
+function warnToConsole(warning: SkippedMarketWarning): void {
+  console.warn("[hulu] skipped invalid market", warning);
+}
+
+/** ["market_instances", 3, "outcome_instances", 0, "odds"] -> "market_instances[3].outcome_instances[0].odds" */
+function formatPath(path: readonly PropertyKey[]): string {
+  return path.reduce<string>(
+    (out, key) => (typeof key === "number" ? `${out}[${key}]` : out ? `${out}.${String(key)}` : String(key)),
+    "",
+  );
+}
+
+function idOf(value: unknown): number | string | null {
+  if (typeof value !== "object" || value === null || !("id" in value)) return null;
+  return typeof value.id === "number" || typeof value.id === "string" ? value.id : null;
+}
+
+/** The outcome id when the path points inside market_instances[i].outcome_instances[j]. */
+function outcomeIdAt(market: unknown, path: readonly PropertyKey[]): number | string | null {
+  const [, , field, index] = path;
+  if (field !== "outcome_instances" || typeof index !== "number") return null;
+  if (typeof market !== "object" || market === null || !("outcome_instances" in market)) return null;
+  const outcomes = market.outcome_instances;
+  return Array.isArray(outcomes) ? idOf(outcomes[index]) : null;
 }
 
 function normalizeCompetitor(raw: RawEvent["home_competitor"]): Competitor {

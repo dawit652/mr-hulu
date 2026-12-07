@@ -9,6 +9,6 @@ export {
   type RetryInfo,
 } from "./http.js";
 export * from "./errors.js";
-export { normalizeConfig, normalizeMatch, parseConfig, parseMatch } from "./normalize.js";
+export { normalizeConfig, normalizeMatch, parseConfig, parseMatch, type ParseOptions } from "./normalize.js";
 export * from "./schemas.js";
 export type * from "./types.js";

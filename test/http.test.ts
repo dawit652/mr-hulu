@@ -286,4 +286,20 @@ describe("HuluClient", () => {
     expect(err).toBeInstanceOf(ValidationError);
     expect((err as ValidationError).url).toContain("/player/sport/events/1/");
   });
+
+  it("passes skipped-market warnings to onWarning, tagged with the request URL", async () => {
+    const broken = JSON.parse(fixtureText);
+    broken.market_instances[3].outcome_instances[0].odds = "N/A";
+    const fetch = vi.fn(async () => new Response(JSON.stringify(broken)));
+    const onWarning = vi.fn();
+    const hulu = new HuluClient({ minIntervalMs: 0, fetch: fetch as typeof globalThis.fetch, onWarning });
+
+    const match = await hulu.getMatch(82451);
+    expect(match.markets).toHaveLength(broken.market_instances.length - 1);
+    expect(onWarning).toHaveBeenCalledTimes(1);
+    expect(onWarning.mock.calls[0]?.[0]).toMatchObject({
+      source: "https://api.hulusport.com/player/sport/events/82451/?locale=en",
+      path: "market_instances[3].outcome_instances[0].odds",
+    });
+  });
 });

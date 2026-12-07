@@ -69,7 +69,8 @@ export const RawEventSchema = z.object({
   market_count: count,
   outcome_count: count,
   last_message_timestamp: z.number(),
-  market_instances: z.array(RawMarketSchema),
+  /** Each item is checked against RawMarketSchema on its own in parseMatch, so one bad market cannot sink the match. */
+  market_instances: z.array(z.unknown()),
 });
 
 // ---------- /player/sport/config/ ----------

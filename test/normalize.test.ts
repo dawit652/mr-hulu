@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { ValidationError, parseConfig, parseMatch } from "../src/hulu/index.js";
+import { describe, expect, it, vi } from "vitest";
+import { ValidationError, parseConfig, parseMatch, type SkippedMarketWarning } from "../src/hulu/index.js";
 
 const fixture = (name: string): any =>
   JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), "utf8"));
@@ -62,12 +62,72 @@ describe("parseMatch", () => {
     expect((err as ValidationError).issues[0]?.path).toEqual(["home_competitor"]);
   });
 
-  it("rejects malformed odds deep in the tree", () => {
+  it("skips only a market with malformed odds, warning with the exact path and raw ids", () => {
     const broken = structuredClone(raw);
     broken.market_instances[3].outcome_instances[0].odds = "N/A";
-    const err = catchError(() => parseMatch(broken)) as ValidationError;
+    const warnings: SkippedMarketWarning[] = [];
+    const match = parseMatch(broken, "https://example.test/match", { onWarning: (w) => warnings.push(w) });
+
+    expect(match.markets).toHaveLength(raw.market_instances.length - 1);
+    expect(match.markets.map((m) => m.id)).not.toContain(raw.market_instances[3].id);
+    expect(warnings).toEqual([
+      {
+        type: "skipped_market",
+        source: "https://example.test/match",
+        path: "market_instances[3].outcome_instances[0].odds",
+        message: expect.any(String),
+        marketId: raw.market_instances[3].id,
+        outcomeId: raw.market_instances[3].outcome_instances[0].id,
+        issueCount: 1,
+      },
+    ]);
+  });
+
+  it("skips a market that is not even an object, reporting a null id", () => {
+    const broken = structuredClone(raw);
+    broken.market_instances[5] = "garbage";
+    const warnings: SkippedMarketWarning[] = [];
+    const match = parseMatch(broken, "match", { onWarning: (w) => warnings.push(w) });
+    expect(match.markets).toHaveLength(raw.market_instances.length - 1);
+    expect(warnings).toMatchObject([{ path: "market_instances[5]", marketId: null, outcomeId: null }]);
+  });
+
+  it("throws instead of returning no markets when every market fails (payload shape changed)", () => {
+    const broken = structuredClone(raw);
+    for (const market of broken.market_instances) delete market.status;
+    const onWarning = vi.fn();
+    const err = catchError(() => parseMatch(broken, "match", { onWarning })) as ValidationError;
     expect(err).toBeInstanceOf(ValidationError);
-    expect(err.issues[0]?.path).toEqual(["market_instances", 3, "outcome_instances", 0, "odds"]);
+    expect(err.message).toContain("market_instances[0].status");
+    expect(err.issues).toHaveLength(raw.market_instances.length);
+    expect(onWarning).not.toHaveBeenCalled();
+  });
+
+  it("still throws when market_instances itself is not an array", () => {
+    const err = catchError(() => parseMatch({ ...raw, market_instances: {} })) as ValidationError;
+    expect(err).toBeInstanceOf(ValidationError);
+    expect(err.issues[0]?.path).toEqual(["market_instances"]);
+  });
+
+  it("returns an empty market list, without warnings, for a match that has no markets", () => {
+    const onWarning = vi.fn();
+    expect(parseMatch({ ...raw, market_instances: [] }, "match", { onWarning }).markets).toEqual([]);
+    expect(onWarning).not.toHaveBeenCalled();
+  });
+
+  it("warns through console.warn when no onWarning is given, so drops are never silent", () => {
+    const broken = structuredClone(raw);
+    broken.market_instances[3].outcome_instances[0].odds = "N/A";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      parseMatch(broken);
+      expect(warn).toHaveBeenCalledWith(
+        "[hulu] skipped invalid market",
+        expect.objectContaining({ path: "market_instances[3].outcome_instances[0].odds" }),
+      );
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("accepts a null expiry_utc, as live markets send, alongside dated markets", () => {
@@ -78,12 +138,15 @@ describe("parseMatch", () => {
     expect(second?.expiresAt).toEqual(new Date(raw.market_instances[1].expiry_utc));
   });
 
-  it("still rejects an expiry_utc that is neither null nor an ISO datetime", () => {
+  it("skips a market whose expiry_utc is neither null nor a datetime, with no outcome id", () => {
     const broken = structuredClone(raw);
     broken.market_instances[0].expiry_utc = "soon";
-    const err = catchError(() => parseMatch(broken)) as ValidationError;
-    expect(err).toBeInstanceOf(ValidationError);
-    expect(err.issues[0]?.path).toEqual(["market_instances", 0, "expiry_utc"]);
+    const warnings: SkippedMarketWarning[] = [];
+    const match = parseMatch(broken, "match", { onWarning: (w) => warnings.push(w) });
+    expect(match.markets[0]?.id).toBe(raw.market_instances[1].id);
+    expect(warnings).toMatchObject([
+      { path: "market_instances[0].expiry_utc", marketId: raw.market_instances[0].id, outcomeId: null },
+    ]);
   });
 
   it("rejects a kickoff that is not an ISO datetime", () => {
