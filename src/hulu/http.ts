@@ -1,0 +1,196 @@
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  ForbiddenError,
+  HttpError,
+  HuluApiError,
+  NetworkError,
+  NotFoundError,
+  RateLimitError,
+  ServerError,
+  TimeoutError,
+  ValidationError,
+  isRetryable,
+} from "./errors.js";
+
+export interface RetryInfo {
+  url: string;
+  /** 1-based number of the retry about to happen. */
+  attempt: number;
+  delayMs: number;
+  error: HuluApiError;
+}
+
+export interface HttpClientOptions {
+  baseUrl: string;
+  /** Per-attempt budget covering connect, headers and body. */
+  timeoutMs: number;
+  /** Retries after the first attempt, for 429, 5xx, timeouts and network errors. */
+  maxRetries: number;
+  /** Backoff for attempt n is ~retryBaseDelayMs * 2^n, jittered, capped at retryMaxDelayMs. */
+  retryBaseDelayMs: number;
+  retryMaxDelayMs: number;
+  /** A 429 whose Retry-After exceeds this is thrown immediately instead of waited out. */
+  maxRetryAfterMs: number;
+  /** Minimum gap between request starts across all calls on this client. 0 disables. */
+  minIntervalMs: number;
+  userAgent: string;
+  headers: Record<string, string>;
+  onRetry?: (info: RetryInfo) => void;
+  // Injection points, mainly for tests.
+  fetch: typeof fetch;
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  now: () => number;
+  random: () => number;
+}
+
+export interface RequestOptions {
+  query?: Record<string, string | number | undefined>;
+  signal?: AbortSignal;
+}
+
+export interface JsonResponse {
+  url: string;
+  status: number;
+  headers: Headers;
+  /** Raw body exactly as received. */
+  text: string;
+  /** Parsed body. Not validated. */
+  data: unknown;
+}
+
+export const DEFAULT_HTTP_OPTIONS: HttpClientOptions = {
+  baseUrl: "https://api.hulusport.com",
+  timeoutMs: 15_000,
+  maxRetries: 3,
+  retryBaseDelayMs: 1_000,
+  retryMaxDelayMs: 30_000,
+  maxRetryAfterMs: 120_000,
+  minIntervalMs: 1_000,
+  userAgent: "mr-hulu-client/0.1",
+  headers: {},
+  fetch: (...args) => globalThis.fetch(...args),
+  sleep: (ms, signal) => delay(ms, undefined, signal ? { signal } : {}),
+  now: () => Date.now(),
+  random: Math.random,
+};
+
+export class HttpClient {
+  readonly options: Readonly<HttpClientOptions>;
+  private nextSlotAt = 0;
+
+  constructor(options: Partial<HttpClientOptions> = {}) {
+    this.options = { ...DEFAULT_HTTP_OPTIONS, ...options };
+  }
+
+  buildUrl(path: string, query: RequestOptions["query"] = {}): string {
+    const url = new URL(path, this.options.baseUrl);
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined) url.searchParams.set(key, String(value));
+    }
+    return url.toString();
+  }
+
+  async getJson(path: string, { query, signal }: RequestOptions = {}): Promise<JsonResponse> {
+    const url = this.buildUrl(path, query);
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      await this.throttle(signal);
+      try {
+        return await this.attemptOnce(url, signal);
+      } catch (err) {
+        if (!(err instanceof HuluApiError) || !isRetryable(err) || attempt >= this.options.maxRetries) {
+          throw err;
+        }
+        const delayMs = this.retryDelay(err, attempt);
+        if (delayMs === undefined) throw err;
+        this.options.onRetry?.({ url, attempt: attempt + 1, delayMs, error: err });
+        await this.options.sleep(delayMs, signal);
+      }
+    }
+  }
+
+  private async attemptOnce(url: string, signal: AbortSignal | undefined): Promise<JsonResponse> {
+    const { timeoutMs } = this.options;
+    const timeout = AbortSignal.timeout(timeoutMs);
+    let res: Response;
+    let text: string;
+    try {
+      res = await this.options.fetch(url, {
+        headers: { Accept: "application/json", "User-Agent": this.options.userAgent, ...this.options.headers },
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      text = await res.text();
+    } catch (err) {
+      // Caller cancellation is not an API failure: surface their reason untouched.
+      if (signal?.aborted) throw signal.reason;
+      if (timeout.aborted) throw new TimeoutError(url, timeoutMs);
+      throw new NetworkError(`Network error requesting ${url}: ${(err as Error).message}`, url, { cause: err });
+    }
+
+    if (!res.ok) throw toHttpError(res, url, text, this.options.now());
+
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new ValidationError(`Response from ${url} is not valid JSON`, url);
+    }
+    return { url, status: res.status, headers: res.headers, text, data };
+  }
+
+  /** Reserves the next start slot synchronously, so concurrent callers queue up. */
+  private async throttle(signal: AbortSignal | undefined): Promise<void> {
+    const { minIntervalMs } = this.options;
+    if (minIntervalMs <= 0) return;
+    const now = this.options.now();
+    const startAt = Math.max(now, this.nextSlotAt);
+    this.nextSlotAt = startAt + minIntervalMs;
+    if (startAt > now) await this.options.sleep(startAt - now, signal);
+  }
+
+  /** Returns undefined when the server asks us to wait longer than we are willing to. */
+  private retryDelay(err: HuluApiError, attempt: number): number | undefined {
+    if (err instanceof RateLimitError && err.retryAfterMs !== undefined) {
+      return err.retryAfterMs <= this.options.maxRetryAfterMs ? err.retryAfterMs : undefined;
+    }
+    const { retryBaseDelayMs, retryMaxDelayMs, random } = this.options;
+    const ceiling = Math.min(retryMaxDelayMs, retryBaseDelayMs * 2 ** attempt);
+    // "Equal jitter": wait between 50% and 100% of the ceiling.
+    return Math.round(ceiling / 2 + (ceiling / 2) * random());
+  }
+}
+
+function toHttpError(res: Response, url: string, body: string, nowMs: number): HttpError {
+  const snippet = body.slice(0, 500);
+  const detail = errorDetail(body);
+  const message = `HTTP ${res.status} from ${url}${detail ? `: ${detail}` : ""}`;
+  if (res.status === 403) return new ForbiddenError(403, url, snippet, message);
+  if (res.status === 404) return new NotFoundError(404, url, snippet, message);
+  if (res.status === 429) {
+    return new RateLimitError(url, snippet, parseRetryAfter(res.headers.get("retry-after"), nowMs));
+  }
+  if (res.status >= 500) return new ServerError(res.status, url, snippet, message);
+  return new HttpError(res.status, url, snippet, message);
+}
+
+/** The API reports errors as `{"detail": "..."}`. */
+function errorDetail(body: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed && typeof parsed === "object" && "detail" in parsed && typeof parsed.detail === "string") {
+      return parsed.detail;
+    }
+  } catch {
+    // Not JSON (e.g. a CDN HTML error page).
+  }
+  return undefined;
+}
+
+/** Retry-After is either delta-seconds or an HTTP date. */
+export function parseRetryAfter(value: string | null, nowMs: number): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
+  const at = Date.parse(trimmed);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - nowMs);
+}

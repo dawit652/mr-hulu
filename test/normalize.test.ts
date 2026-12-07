@@ -1,0 +1,112 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { ValidationError, parseConfig, parseMatch } from "../src/hulu/index.js";
+
+const fixture = (name: string): any =>
+  JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), "utf8"));
+
+describe("parseMatch", () => {
+  const raw = fixture("match-82451.json");
+
+  it("normalizes the saved fixture", () => {
+    const match = parseMatch(raw);
+
+    expect(match).toMatchObject({
+      id: 82451,
+      externalId: "13980699",
+      sportTypeId: 2,
+      tournament: { id: 69, name: "Italy Serie A", categoryId: 47 },
+      home: { id: 603, name: "Venezia", abbreviation: null, countryCode: null },
+      away: { id: 240, name: "Sassuolo" },
+      isLive: false,
+      score: { home: 0, away: 0 },
+      clock: { phase: "not_started", phaseKind: "pre", stopped: true },
+    });
+    expect(match.kickoff.toISOString()).toBe("2026-12-07T17:30:00.000Z");
+    expect(match.markets).toHaveLength(raw.market_instances.length);
+    expect(match.markets.flatMap((m) => m.outcomes)).toHaveLength(
+      raw.market_instances.reduce((n: number, m: any) => n + m.outcome_instances.length, 0),
+    );
+  });
+
+  it("parses odds and specifiers", () => {
+    const match = parseMatch(raw);
+    const threeWay = match.markets.find((m) => m.name === "3 way");
+    expect(threeWay?.outcomes.map((o) => [o.name, o.odds, o.oddsRaw])).toEqual([
+      ["Venezia", 2.3, "2.3000"],
+      ["Draw", 3.4, "3.4000"],
+      ["Sassuolo", 3.2, "3.2000"],
+    ]);
+
+    for (const market of match.markets) {
+      expect(Object.values(market.specifiers).every((v) => typeof v === "string")).toBe(true);
+      for (const outcome of market.outcomes) expect(outcome.odds).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it("keeps only numeric home/away live statistics", () => {
+    const { liveStatistics } = parseMatch(raw);
+    expect(liveStatistics.corners).toEqual({ home: 0, away: 0 });
+    expect(liveStatistics).not.toHaveProperty("phase");
+  });
+
+  it("ignores unknown extra fields", () => {
+    expect(() => parseMatch({ ...raw, brand_new_field: { x: 1 } })).not.toThrow();
+  });
+
+  it("rejects a payload missing a required field, with the path in the issues", () => {
+    const { home_competitor: _, ...broken } = raw;
+    const err = catchError(() => parseMatch(broken, "https://example.test/match"));
+    expect(err).toBeInstanceOf(ValidationError);
+    expect((err as ValidationError).url).toBe("https://example.test/match");
+    expect((err as ValidationError).issues[0]?.path).toEqual(["home_competitor"]);
+  });
+
+  it("rejects malformed odds deep in the tree", () => {
+    const broken = structuredClone(raw);
+    broken.market_instances[3].outcome_instances[0].odds = "N/A";
+    const err = catchError(() => parseMatch(broken)) as ValidationError;
+    expect(err).toBeInstanceOf(ValidationError);
+    expect(err.issues[0]?.path).toEqual(["market_instances", 3, "outcome_instances", 0, "odds"]);
+  });
+
+  it("rejects a kickoff that is not an ISO datetime", () => {
+    expect(() => parseMatch({ ...raw, kickoff: "tonight" })).toThrow(ValidationError);
+  });
+});
+
+describe("parseConfig", () => {
+  const raw = fixture("config.json");
+
+  it("normalizes the saved fixture", () => {
+    const config = parseConfig(raw);
+    expect(config.sportTypes.length).toBe(raw.sport_types.length);
+    expect(config.tournaments.length).toBe(raw.tournaments.length);
+    expect(config.marketTemplates.length).toBe(raw.market_templates.length);
+    expect(config.outcomeTemplates.length).toBe(raw.outcome_templates.length);
+    expect(config.sportTypes.find((s) => s.id === 2)).toMatchObject({ name: "Football", isActive: true });
+    expect(config.leagueLabel).toBe("league");
+  });
+
+  it("splits specifier names and nulls empty identifiers", () => {
+    const config = parseConfig(raw);
+    const totals = config.marketTemplates.find((t) => t.id === 30);
+    expect(totals).toMatchObject({ name: "Total Games Over/Under", specifierNames: ["hcp"], sportTypeId: 1 });
+    const noSpecifiers = config.marketTemplates.find((t) => t.specifierNames.length === 0);
+    expect(noSpecifiers).toBeDefined();
+    expect(config.outcomeTemplates.find((o) => o.id === 3)?.identifier).toBeNull();
+  });
+
+  it("rejects a payload whose arrays are the wrong type", () => {
+    expect(() => parseConfig({ ...raw, tournaments: "nope" })).toThrow(ValidationError);
+  });
+});
+
+function catchError(fn: () => unknown): unknown {
+  try {
+    fn();
+  } catch (err) {
+    return err;
+  }
+  throw new Error("expected function to throw");
+}

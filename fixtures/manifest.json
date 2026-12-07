@@ -1,0 +1,16 @@
+[
+  {
+    "file": "config.json",
+    "url": "https://api.hulusport.com/player/sport/config/?locale=en",
+    "fetchedAt": "2026-12-07T12:10:56.668Z",
+    "lastModified": "Mon, 07 Dec 2026 12:10:56 GMT",
+    "bytes": 1540011
+  },
+  {
+    "file": "match-82451.json",
+    "url": "https://api.hulusport.com/player/sport/events/82451/?locale=en",
+    "fetchedAt": "2026-12-07T12:10:55.786Z",
+    "lastModified": "Mon, 07 Dec 2026 12:10:55 GMT",
+    "bytes": 247533
+  }
+]
