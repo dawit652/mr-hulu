@@ -54,6 +54,8 @@ Repeat requests are cheap. The client remembers each response's `Last-Modified` 
 
 `minIntervalMs` is enforced by one limiter shared by every client in the process that talks to the same API origin, so creating a second `HuluClient` cannot double the request rate. A different origin (for example a local mock server) gets its own budget. Pass `limiter` to share a budget explicitly or to isolate a client in tests. Separate processes do not share a budget.
 
+Spacing is checked against the actual previous start, so a timer that fires late can only delay requests, never bunch them. A 429 pauses every client sharing the limiter until its `Retry-After` has passed (or the backoff delay, when there is none), not just the call that received it; calls already queued inside the pause re-queue behind it.
+
 ## Errors
 
 All errors extend `HuluApiError` and carry the request `url`.

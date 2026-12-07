@@ -41,14 +41,20 @@ function setup(replies: Reply[], options: Partial<HttpClientOptions> = {}) {
     return reply;
   });
   const onRetry = vi.fn();
+  let clock = 0; // moves only when the client sleeps; these tests make one call at a time
   const http = new HttpClient({
     baseUrl: "https://api.test",
+    limiter: new RateLimiter(),
     minIntervalMs: 0,
     retryBaseDelayMs: 100,
     retryMaxDelayMs: 1_000,
     random: () => 1,
     fetch: fetch as typeof globalThis.fetch,
-    sleep: async (ms) => void sleeps.push(ms),
+    now: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
     onRetry,
     ...options,
   });
@@ -254,6 +260,23 @@ describe("HttpClient.getJson", () => {
     );
     await onFakeTime(() => [http.getJson("/a/"), http.getJson("/b/"), http.getJson("/c/")]);
     expect(startedAt).toEqual([0, 1_030, 2_030]);
+  });
+
+  it("after a 429, holds every caller until Retry-After has passed, not just the one that got it", async () => {
+    const startedAt: number[] = [];
+    const replies = [json({}, 429, { "retry-after": "5" }), json({}), json({})];
+    const http = new HttpClient(
+      spaced("https://pause.test", startedAt, {
+        limiter: new RateLimiter(),
+        fetch: (async () => {
+          startedAt.push(Date.now());
+          return replies.shift()!;
+        }) as typeof globalThis.fetch,
+      }),
+    );
+    await onFakeTime(() => [http.getJson("/a/"), http.getJson("/b/")]);
+    // Without the shared pause, /b/ would have gone out at 1000 ms, inside the 5 s the server asked for.
+    expect(startedAt).toEqual([0, 5_000, 6_000]);
   });
 
   it("shares one start budget across separately created clients for the same API", async () => {

@@ -111,25 +111,37 @@ export const DEFAULT_HTTP_OPTIONS: HttpClientOptions = {
 export class RateLimiter {
   private nextSlotAt = 0;
   private lastStartAt = -Infinity;
+  private pausedUntil = 0;
 
   /** Reserves the next start slot and returns how long to wait for it (0 = start now). */
   reserve(now: number, intervalMs: number): number {
     const startAt = Math.max(now, this.nextSlotAt);
-    this.nextSlotAt = startAt + intervalMs;
+    if (intervalMs > 0) this.nextSlotAt = startAt + intervalMs;
     return startAt - now;
   }
 
   /**
    * Call when a reserved slot comes up. Records the start and returns 0 if the
-   * previous start was at least `intervalMs` ago; otherwise returns how much
-   * longer to wait. Timers can fire late (for example while a response is being
-   * parsed), so reserved slots alone do not guarantee the spacing.
+   * previous start was at least `intervalMs` ago and no pause is in force;
+   * otherwise returns how much longer to wait. Timers can fire late (for
+   * example while a response is being parsed), so reserved slots alone do not
+   * guarantee the spacing.
    */
   tryStart(now: number, intervalMs: number): number {
-    const earliest = this.lastStartAt + intervalMs;
+    const earliest = Math.max(this.pausedUntil, this.lastStartAt + intervalMs);
     if (now < earliest) return earliest - now;
     this.lastStartAt = now;
     return 0;
+  }
+
+  /** Holds every start until `until`, e.g. for a 429's Retry-After, and moves the queue behind it. */
+  pauseUntil(until: number): void {
+    this.pausedUntil = Math.max(this.pausedUntil, until);
+    this.nextSlotAt = Math.max(this.nextSlotAt, until);
+  }
+
+  isPaused(now: number): boolean {
+    return now < this.pausedUntil;
   }
 }
 
@@ -224,13 +236,16 @@ export class HttpClient {
       try {
         return await this.attemptOnce(url, signal);
       } catch (err) {
-        if (!(err instanceof HuluApiError) || !isRetryable(err) || attempt >= this.options.maxRetries) {
-          throw err;
-        }
+        if (!(err instanceof HuluApiError) || !isRetryable(err)) throw err;
         const delayMs = this.retryDelay(err, attempt);
-        if (delayMs === undefined) throw err;
+        if (err instanceof RateLimitError) {
+          // The server asked us to slow down: hold every caller sharing the limiter, not just this one.
+          this.limiter.pauseUntil(this.options.now() + (err.retryAfterMs ?? delayMs ?? 0));
+        }
+        if (attempt >= this.options.maxRetries || delayMs === undefined) throw err;
         this.options.onRetry?.({ url, attempt: attempt + 1, delayMs, error: err });
-        await withAbortReason(this.options.sleep(delayMs, signal), signal);
+        // After a 429 the next attempt waits out the pause in throttle().
+        if (!(err instanceof RateLimitError)) await withAbortReason(this.options.sleep(delayMs, signal), signal);
       }
     }
   }
@@ -278,13 +293,16 @@ export class HttpClient {
 
   /** Waits for this request's start slot on the (usually shared) limiter. */
   private async throttle(signal: AbortSignal | undefined): Promise<void> {
-    const { minIntervalMs } = this.options;
-    if (minIntervalMs <= 0) return;
-    let waitMs = this.limiter.reserve(this.options.now(), minIntervalMs);
+    // Even with no floor (0), a client still waits out a pause set by a 429.
+    const interval = Math.max(0, this.options.minIntervalMs);
+    let waitMs = this.limiter.reserve(this.options.now(), interval);
     for (;;) {
       if (waitMs > 0) await this.options.sleep(waitMs, signal);
-      waitMs = this.limiter.tryStart(this.options.now(), minIntervalMs);
+      const now = this.options.now();
+      waitMs = this.limiter.tryStart(now, interval);
       if (waitMs <= 0) return;
+      // A 429 paused everyone after this slot was reserved: queue again behind the pause.
+      if (this.limiter.isPaused(now)) waitMs = this.limiter.reserve(now, interval);
     }
   }
 
