@@ -14,7 +14,6 @@ import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   CircuitBreaker,
-  GuardedHuluClient,
   HuluClient,
   parseConfig,
   parseMatch,
@@ -189,10 +188,13 @@ const forbidden = () =>
       onCircuitOpen: (info) => opens.push({ at: performance.now(), info }),
       onCircuitClose: () => (closedAt = performance.now() - server.startedAt),
     });
-    const hulu = new GuardedHuluClient(
-      new HuluClient({ baseUrl: server.baseUrl, minIntervalMs: 20, fetch: localOnly(), onWarning: quiet }),
-      breaker,
-    );
+    const hulu = new HuluClient({
+      baseUrl: server.baseUrl,
+      minIntervalMs: 20,
+      fetch: localOnly(),
+      onWarning: quiet,
+      circuitBreaker: breaker,
+    });
 
     // 200 queued calls; the 16th request is answered 403.
     await Promise.allSettled(Array.from({ length: 200 }, (_, i) => hulu.getMatchResponse(400_000 + i)));
@@ -229,17 +231,15 @@ const outage = () =>
       onCircuitOpen: (info) => opens.push({ at: performance.now(), info }),
       onCircuitClose: () => (closed = true),
     });
-    const hulu = new GuardedHuluClient(
-      new HuluClient({
-        baseUrl: server.baseUrl,
-        minIntervalMs: interval,
-        retryBaseDelayMs: 20,
-        retryMaxDelayMs: 100,
-        fetch: localOnly(),
-        onWarning: quiet,
-      }),
-      breaker,
-    );
+    const hulu = new HuluClient({
+      baseUrl: server.baseUrl,
+      minIntervalMs: interval,
+      retryBaseDelayMs: 20,
+      retryMaxDelayMs: 100,
+      fetch: localOnly(),
+      onWarning: quiet,
+      circuitBreaker: breaker,
+    });
     const t0 = performance.now();
     for (let i = 0; performance.now() - t0 < 3_000; i++) {
       await Promise.allSettled(Array.from({ length: 10 }, (_, j) => hulu.getMatchResponse(800_000 + i * 10 + j)));

@@ -49,6 +49,7 @@ Repeat requests are cheap. The client remembers each response's `Last-Modified` 
 | `headers` | | Extra headers sent with every request, on top of the defaults `Accept: application/json` and `Accept-Encoding: gzip, deflate, br`. |
 | `onRetry` | | Called before each retry sleep. |
 | `onWarning` | `console.warn` | Called for each market (`getMatch`) or config entry (`getConfig`) skipped as invalid, with its path and raw ids. |
+| `circuitBreaker` | shared per API | The [circuit breaker](#circuit-breaker). Pass your own `CircuitBreaker` for other thresholds or alert hooks; `false` turns it off for mocks and is refused against the real API. |
 
 ## Request spacing
 
@@ -70,7 +71,7 @@ All errors extend `HuluApiError` and carry the request `url`.
 | `NetworkError` | DNS, TLS, connection reset | Yes |
 | `ValidationError` | body is not JSON, fails the schema outside the lists of markets or config entries, or every entry of one such list fails; `issues` gives each failing path | No |
 | `HttpError` | any other non-2xx | No |
-| `CircuitOpenError` | `GuardedHuluClient` only: the circuit is open, so nothing was sent; carries `retryAt` and `reason` | No |
+| `CircuitOpenError` | the circuit breaker is open, so nothing was sent; carries `retryAt` and `reason` | No |
 
 Cancelling via `signal` rejects with your abort reason and never retries.
 
@@ -90,7 +91,7 @@ Fixtures are saved exactly as received, and only after they pass validation. `fi
 
 ## Circuit breaker
 
-`GuardedHuluClient` wraps a `HuluClient` and sends every call through a `CircuitBreaker`:
+Every `HuluClient` sends its requests through a `CircuitBreaker`. By default it is one breaker per API, shared by every client in the process (`sharedCircuitBreaker`), so a 403 seen by any client stops all of them:
 
 - **Opens** after `failureThreshold` (default 3) calls in a row fail with a 5xx, a network error or a timeout, each after its own retries, or immediately on a single 403.
 - **While open, nothing is sent.** New calls reject with `CircuitOpenError`, and calls already waiting (in the rate limiter, a retry sleep, or in flight) are cancelled.
@@ -99,11 +100,11 @@ Fixtures are saved exactly as received, and only after they pass validation. `fi
 
 A 404 or an unexpected payload counts as the server answering. A 429 neither counts nor resets the streak, since `HttpClient` already honours `Retry-After`, but a probe answered with 429 re-opens the circuit.
 
+For your own alerts or thresholds, create one breaker and give it to every client you make; clients you don't give it to keep using the shared default breaker:
+
 ```ts
-const hulu = new GuardedHuluClient(
-  new HuluClient(),
-  new CircuitBreaker({ onCircuitOpen: (info) => alertOps(`Hulusport circuit open: ${info.reason}`) }),
-);
+const breaker = new CircuitBreaker({ onCircuitOpen: (info) => alertOps(`Hulusport circuit open: ${info.reason}`) });
+const hulu = new HuluClient({ circuitBreaker: breaker });
 ```
 
 ## Load testing
@@ -120,7 +121,7 @@ The API publishes no limits: no `Cache-Control`, no rate-limit headers, and no 4
 
 - **Hard ceiling: 1 request start per second, so 3,600 requests per hour**, for every client in the process talking to `https://api.hulusport.com`, including retries and circuit-breaker probes. With the built-in `fetch`, a lower `minIntervalMs` is refused. Separate processes or machines each get their own budget, so run one.
 - **No URL more often than every ~40 seconds.** Faster than Cloudflare's cache only returns the same data (as a cheap 304, but still a request).
-- **A 429 pauses everything** until its `Retry-After`; **a 403 stops everything** when you use `GuardedHuluClient`.
+- **A 429 pauses everything** until its `Retry-After`; **a 403 stops everything** (the circuit breaker is on by default and cannot be turned off against the real API).
 
 **Matches per hour.** Plan scheduled work at about 3,000 requests per hour, leaving one slot in six free so retries, probes and one-off calls don't push scheduled polls late. Polling the lists takes about 102 of those (the live list every 40 s: 90; the prematch list every 5 min: 12; config every 6 h). That leaves **about 2,900 match requests per hour**:
 

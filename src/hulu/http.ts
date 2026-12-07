@@ -149,6 +149,11 @@ export class RateLimiter {
 export const REAL_API_ORIGIN = "https://api.hulusport.com";
 export const REAL_API_MIN_INTERVAL_MS = 1_000;
 
+/** True when these options would send real requests to the real API (built-in fetch, real origin). */
+export function isRealApiTraffic(options: Pick<HttpClientOptions, "baseUrl" | "fetch">): boolean {
+  return options.fetch === DEFAULT_HTTP_OPTIONS.fetch && new URL(options.baseUrl).origin === REAL_API_ORIGIN;
+}
+
 const sharedLimiters = new Map<string, RateLimiter>();
 
 /**
@@ -174,9 +179,7 @@ export class HttpClient {
 
   constructor(options: Partial<HttpClientOptions> = {}) {
     this.options = { ...DEFAULT_HTTP_OPTIONS, ...options };
-    const realTraffic =
-      this.options.fetch === DEFAULT_HTTP_OPTIONS.fetch && new URL(this.options.baseUrl).origin === REAL_API_ORIGIN;
-    if (realTraffic && this.options.minIntervalMs < REAL_API_MIN_INTERVAL_MS) {
+    if (isRealApiTraffic(this.options) && this.options.minIntervalMs < REAL_API_MIN_INTERVAL_MS) {
       throw new RangeError(
         `minIntervalMs must be at least ${REAL_API_MIN_INTERVAL_MS} ms against ${REAL_API_ORIGIN}, got ${this.options.minIntervalMs}`,
       );

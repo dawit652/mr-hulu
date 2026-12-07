@@ -1,4 +1,3 @@
-import { endpoints, type CallOptions, type HuluClient } from "./client.js";
 import {
   CircuitOpenError,
   ForbiddenError,
@@ -9,8 +8,6 @@ import {
   TimeoutError,
   type CircuitOpenReason,
 } from "./errors.js";
-import type { JsonResponse } from "./http.js";
-import type { Match, SportConfig } from "./types.js";
 
 export type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
 
@@ -200,42 +197,19 @@ function notify<T>(hook: ((info: T) => void) | undefined, info: T): void {
   }
 }
 
-/** HuluClient with every call sent through a CircuitBreaker. */
-export class GuardedHuluClient {
-  constructor(
-    readonly client: HuluClient,
-    readonly breaker: CircuitBreaker = new CircuitBreaker(),
-  ) {}
+const sharedBreakers = new Map<string, CircuitBreaker>();
 
-  getMatch(id: number, options: CallOptions = {}): Promise<Match> {
-    return this.breaker.run(
-      endpoints.match(id),
-      (signal) => this.client.getMatch(id, { ...options, signal }),
-      options.signal,
-    );
+/**
+ * The process-wide breaker for a base URL's origin, with the default settings.
+ * Every HuluClient for the same API uses it unless given its own, so a 403 seen
+ * by any of them stops all of them.
+ */
+export function sharedCircuitBreaker(baseUrl: string): CircuitBreaker {
+  const origin = new URL(baseUrl).origin;
+  let breaker = sharedBreakers.get(origin);
+  if (!breaker) {
+    breaker = new CircuitBreaker();
+    sharedBreakers.set(origin, breaker);
   }
-
-  getConfig(options: CallOptions = {}): Promise<SportConfig> {
-    return this.breaker.run(
-      endpoints.config,
-      (signal) => this.client.getConfig({ ...options, signal }),
-      options.signal,
-    );
-  }
-
-  getMatchResponse(id: number, options: CallOptions = {}): Promise<JsonResponse> {
-    return this.breaker.run(
-      endpoints.match(id),
-      (signal) => this.client.getMatchResponse(id, { ...options, signal }),
-      options.signal,
-    );
-  }
-
-  getConfigResponse(options: CallOptions = {}): Promise<JsonResponse> {
-    return this.breaker.run(
-      endpoints.config,
-      (signal) => this.client.getConfigResponse({ ...options, signal }),
-      options.signal,
-    );
-  }
+  return breaker;
 }

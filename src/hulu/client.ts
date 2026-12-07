@@ -1,4 +1,5 @@
-import { HttpClient, type HttpClientOptions, type JsonResponse } from "./http.js";
+import { sharedCircuitBreaker, type CircuitBreaker } from "./circuit-breaker.js";
+import { HttpClient, REAL_API_ORIGIN, isRealApiTraffic, type HttpClientOptions, type JsonResponse } from "./http.js";
 import { parseConfig, parseMatch, type ParseOptions } from "./normalize.js";
 import type { Match, SportConfig } from "./types.js";
 
@@ -10,6 +11,13 @@ export const endpoints = {
 export interface HuluClientOptions extends Partial<HttpClientOptions>, ParseOptions {
   /** Default `locale` query parameter. */
   locale?: string;
+  /**
+   * Stops every request after a 403 or repeated failures. Defaults to the breaker
+   * shared by all clients in this process for the same API (sharedCircuitBreaker).
+   * Pass your own for different thresholds or alert hooks, or `false` to turn it
+   * off for mocks; turning it off is refused against the real API.
+   */
+  circuitBreaker?: CircuitBreaker | false;
 }
 
 export interface CallOptions {
@@ -21,20 +29,27 @@ export interface CallOptions {
  * Read-only client for the public sport endpoints.
  *
  * Every method throws a HuluApiError subclass on failure: ForbiddenError,
- * NotFoundError, RateLimitError, ServerError, TimeoutError, NetworkError or
- * ValidationError. Retryable ones have already been retried per the options.
+ * NotFoundError, RateLimitError, ServerError, TimeoutError, NetworkError,
+ * ValidationError, or CircuitOpenError when the circuit breaker is open and
+ * nothing was sent. Retryable ones have already been retried per the options.
  * getMatch and getConfig skip individual invalid markets or config entries and
  * report them via `onWarning`.
  */
 export class HuluClient {
   readonly http: HttpClient;
+  /** Undefined only when turned off with `circuitBreaker: false`. */
+  readonly circuitBreaker: CircuitBreaker | undefined;
   /** Parsed results keyed by response body, so a 304 returns the same object without re-parsing. */
   private readonly parsed = new WeakMap<object, unknown>();
   private readonly locale: string;
   private readonly parseOptions: ParseOptions;
 
-  constructor({ locale = "en", onWarning, ...httpOptions }: HuluClientOptions = {}) {
+  constructor({ locale = "en", onWarning, circuitBreaker, ...httpOptions }: HuluClientOptions = {}) {
     this.http = new HttpClient(httpOptions);
+    if (circuitBreaker === false && isRealApiTraffic(this.http.options)) {
+      throw new RangeError(`The circuit breaker cannot be turned off against ${REAL_API_ORIGIN}`);
+    }
+    this.circuitBreaker = circuitBreaker === false ? undefined : (circuitBreaker ?? sharedCircuitBreaker(this.http.options.baseUrl));
     this.locale = locale;
     this.parseOptions = onWarning ? { onWarning } : {};
   }
@@ -61,8 +76,11 @@ export class HuluClient {
     return this.get(endpoints.config, options);
   }
 
+  /** Every request goes through here, and through the circuit breaker. */
   private get(path: string, { locale = this.locale, signal }: CallOptions): Promise<JsonResponse> {
-    return this.http.getJson(path, { query: { locale }, ...(signal ? { signal } : {}) });
+    const request = (requestSignal: AbortSignal | undefined) =>
+      this.http.getJson(path, { query: { locale }, ...(requestSignal ? { signal: requestSignal } : {}) });
+    return this.circuitBreaker ? this.circuitBreaker.run(path, request, signal) : request(signal);
   }
 
   /**

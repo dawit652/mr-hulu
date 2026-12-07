@@ -19,7 +19,7 @@ export type * from "./types.js";
 export {
   CircuitBreaker,
   DEFAULT_CIRCUIT_BREAKER_OPTIONS,
-  GuardedHuluClient,
+  sharedCircuitBreaker,
   type CircuitBreakerOptions,
   type CircuitCloseInfo,
   type CircuitOpenInfo,

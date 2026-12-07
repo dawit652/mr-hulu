@@ -4,7 +4,6 @@ import {
   CircuitBreaker,
   CircuitOpenError,
   ForbiddenError,
-  GuardedHuluClient,
   HuluClient,
   NetworkError,
   NotFoundError,
@@ -12,6 +11,7 @@ import {
   ServerError,
   TimeoutError,
   ValidationError,
+  sharedCircuitBreaker,
   type CircuitBreakerOptions,
 } from "../src/hulu/index.js";
 
@@ -207,40 +207,66 @@ describe("CircuitBreaker", () => {
   });
 });
 
-describe("GuardedHuluClient", () => {
+describe("HuluClient's circuit breaker (on by default)", () => {
   const fixtureText = readFileSync(new URL("../fixtures/match-82451.json", import.meta.url), "utf8");
+  const blocked = () => vi.fn(async () => new Response("<html>blocked</html>", { status: 403 }));
 
   it("returns normal results while CLOSED", async () => {
     const hulu = new HuluClient({
       baseUrl: "https://guarded.test",
       minIntervalMs: 0,
       fetch: (async () => new Response(fixtureText)) as typeof globalThis.fetch,
+      circuitBreaker: new CircuitBreaker({ onCircuitOpen: vi.fn() }),
     });
-    const guarded = new GuardedHuluClient(hulu, new CircuitBreaker({ onCircuitOpen: vi.fn() }));
-    const match = await guarded.getMatch(82451);
+    const match = await hulu.getMatch(82451);
     expect(match.home.name).toBe("Venezia");
-    expect(guarded.breaker.state).toBe("CLOSED");
+    expect(hulu.circuitBreaker?.state).toBe("CLOSED");
+  });
+
+  it("is on by default and shared: after a 403 on one client, another client for the same API sends nothing", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const fetch = blocked();
+      const options = { baseUrl: "https://default-breaker.test", minIntervalMs: 0, fetch: fetch as typeof globalThis.fetch };
+      const a = new HuluClient(options);
+      const b = new HuluClient(options);
+      expect(a.circuitBreaker).toBe(sharedCircuitBreaker("https://default-breaker.test/anything"));
+      expect(b.circuitBreaker).toBe(a.circuitBreaker);
+
+      await expect(a.getConfigResponse()).rejects.toBeInstanceOf(ForbiddenError);
+      await expect(b.getMatchResponse(1)).rejects.toBeInstanceOf(CircuitOpenError);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(logged).toHaveBeenCalledWith("[hulu] circuit opened", expect.objectContaining({ reason: "forbidden" }));
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it("can be turned off for mocks, but not against the real API", () => {
+    const mocked = new HuluClient({ circuitBreaker: false, fetch: blocked() as unknown as typeof globalThis.fetch });
+    expect(mocked.circuitBreaker).toBeUndefined();
+    expect(() => new HuluClient({ circuitBreaker: false })).toThrow("cannot be turned off against https://api.hulusport.com");
   });
 
   it("after a 403, a request already queued behind the rate limiter is never sent", async () => {
-    const fetch = vi.fn(async () => new Response("<html>blocked</html>", { status: 403 }));
+    const fetch = blocked();
+    const onCircuitOpen = vi.fn();
     const hulu = new HuluClient({
       baseUrl: "https://guarded-403.test",
       minIntervalMs: 1_000,
       now: () => 0,
       sleep: (_ms, signal) => waitForAbort(signal!), // the queued call waits for its slot until cancelled
       fetch: fetch as typeof globalThis.fetch,
+      circuitBreaker: new CircuitBreaker({ onCircuitOpen }),
     });
-    const onCircuitOpen = vi.fn();
-    const guarded = new GuardedHuluClient(hulu, new CircuitBreaker({ onCircuitOpen }));
 
-    const [first, queued] = await Promise.allSettled([guarded.getConfigResponse(), guarded.getMatchResponse(82451)]);
+    const [first, queued] = await Promise.allSettled([hulu.getConfigResponse(), hulu.getMatchResponse(82451)]);
     expect(first).toMatchObject({ status: "rejected", reason: expect.any(ForbiddenError) });
     expect(queued).toMatchObject({ status: "rejected", reason: expect.any(CircuitOpenError) });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(onCircuitOpen).toHaveBeenCalledTimes(1);
 
-    await expect(guarded.getConfigResponse()).rejects.toBeInstanceOf(CircuitOpenError);
+    await expect(hulu.getConfigResponse()).rejects.toBeInstanceOf(CircuitOpenError);
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
