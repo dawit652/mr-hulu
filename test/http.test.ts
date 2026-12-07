@@ -162,6 +162,38 @@ describe("HttpClient.getJson", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  // These two use the real default sleep, whose own rejection on abort is a generic AbortError.
+  it("rejects with the caller's own reason when cancelled while waiting for a start slot", async () => {
+    const fetch = vi.fn(async () => json({}));
+    const http = new HttpClient({
+      baseUrl: "https://cancel-slot.test",
+      minIntervalMs: 60_000,
+      now: () => 0,
+      fetch: fetch as typeof globalThis.fetch,
+    });
+    await http.getJson("/first/"); // takes the only slot for the next minute
+    const controller = new AbortController();
+    const waiting = http.getJson("/second/", { signal: controller.signal });
+    const reason = new Error("user cancelled");
+    controller.abort(reason);
+    await expect(waiting).rejects.toBe(reason);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects with the caller's own reason when cancelled while waiting to retry", async () => {
+    const controller = new AbortController();
+    const reason = new Error("user cancelled");
+    const fetch = vi.fn(async () => json({}, 503));
+    const http = new HttpClient({
+      baseUrl: "https://cancel-retry.test",
+      minIntervalMs: 0,
+      fetch: fetch as typeof globalThis.fetch,
+      onRetry: () => controller.abort(reason), // cancel just as the retry wait begins
+    });
+    await expect(http.getJson("/x/", { signal: controller.signal })).rejects.toBe(reason);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("wraps connection failures in NetworkError and retries them", async () => {
     const { http } = setup([new TypeError("fetch failed"), json({ ok: 1 })]);
     await expect(http.getJson("/x/")).resolves.toMatchObject({ data: { ok: 1 } });

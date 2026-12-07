@@ -133,7 +133,7 @@ export class HttpClient {
     const url = this.buildUrl(path, query);
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
-      await this.throttle(signal);
+      await withAbortReason(this.throttle(signal), signal);
       try {
         return await this.attemptOnce(url, signal);
       } catch (err) {
@@ -143,7 +143,7 @@ export class HttpClient {
         const delayMs = this.retryDelay(err, attempt);
         if (delayMs === undefined) throw err;
         this.options.onRetry?.({ url, attempt: attempt + 1, delayMs, error: err });
-        await this.options.sleep(delayMs, signal);
+        await withAbortReason(this.options.sleep(delayMs, signal), signal);
       }
     }
   }
@@ -236,4 +236,16 @@ export function parseRetryAfter(value: string | null, nowMs: number): number | u
   if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000;
   const at = Date.parse(trimmed);
   return Number.isNaN(at) ? undefined : Math.max(0, at - nowMs);
+}
+
+/**
+ * A cancelled sleep rejects with a generic AbortError. Surface the caller's own
+ * abort reason instead, as a cancelled request does.
+ */
+async function withAbortReason<T>(waiting: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  try {
+    return await waiting;
+  } catch (err) {
+    throw signal?.aborted ? signal.reason : err;
+  }
 }
