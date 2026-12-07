@@ -70,6 +70,22 @@ describe("parseMatch", () => {
     expect(err.issues[0]?.path).toEqual(["market_instances", 3, "outcome_instances", 0, "odds"]);
   });
 
+  it("accepts a null expiry_utc, as live markets send, alongside dated markets", () => {
+    const mixed = structuredClone(raw);
+    mixed.market_instances[0].expiry_utc = null;
+    const [first, second] = parseMatch(mixed).markets;
+    expect(first?.expiresAt).toBeNull();
+    expect(second?.expiresAt).toEqual(new Date(raw.market_instances[1].expiry_utc));
+  });
+
+  it("still rejects an expiry_utc that is neither null nor an ISO datetime", () => {
+    const broken = structuredClone(raw);
+    broken.market_instances[0].expiry_utc = "soon";
+    const err = catchError(() => parseMatch(broken)) as ValidationError;
+    expect(err).toBeInstanceOf(ValidationError);
+    expect(err.issues[0]?.path).toEqual(["market_instances", 0, "expiry_utc"]);
+  });
+
   it("rejects a kickoff that is not an ISO datetime", () => {
     expect(() => parseMatch({ ...raw, kickoff: "tonight" })).toThrow(ValidationError);
   });

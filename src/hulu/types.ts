@@ -52,7 +52,8 @@ export interface Market {
   specifiers: Readonly<Record<string, string>>;
   status: MarketStatus;
   inPlay: boolean;
-  expiresAt: Date;
+  /** null when the API sends none, which live markets do. */
+  expiresAt: Date | null;
   cashoutAvailable: boolean;
   outcomes: Outcome[];
 }

@@ -36,7 +36,8 @@ export const RawMarketSchema = z.object({
   specifiers: z.record(z.string(), z.union([z.string(), z.number()])),
   status: z.string(),
   is_in_play: z.boolean(),
-  expiry_utc: dateTime,
+  /** null on every live market observed so far, and on a few prematch ones. */
+  expiry_utc: dateTime.nullable(),
   cashout_available: z.boolean(),
   outcome_instances: z.array(RawOutcomeSchema),
 });

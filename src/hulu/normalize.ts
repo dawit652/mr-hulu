@@ -80,7 +80,7 @@ function normalizeMarket(raw: RawMarket): Market {
     specifiers: Object.fromEntries(Object.entries(raw.specifiers).map(([k, v]) => [k, String(v)])),
     status: raw.status,
     inPlay: raw.is_in_play,
-    expiresAt: new Date(raw.expiry_utc),
+    expiresAt: raw.expiry_utc === null ? null : new Date(raw.expiry_utc),
     cashoutAvailable: raw.cashout_available,
     outcomes: raw.outcome_instances.map(normalizeOutcome),
   };
