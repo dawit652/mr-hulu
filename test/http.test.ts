@@ -7,6 +7,7 @@ import {
   DEFAULT_HTTP_OPTIONS,
   ForbiddenError,
   HttpClient,
+  HttpError,
   HuluClient,
   NetworkError,
   NotFoundError,
@@ -309,6 +310,137 @@ describe("parseRetryAfter", () => {
     expect(parseRetryAfter("Mon, 07 Dec 2026 11:00:00 GMT", now)).toBe(0);
     expect(parseRetryAfter("soon", now)).toBeUndefined();
     expect(parseRetryAfter(null, now)).toBeUndefined();
+  });
+});
+
+describe("conditional requests and shared in-flight requests", () => {
+  const lastModified = "Mon, 07 Dec 2026 12:45:45 GMT";
+  const sentHeaders = (fetch: { mock: { calls: unknown[][] } }, call: number) =>
+    (fetch.mock.calls[call]?.[1] as RequestInit | undefined)?.headers as Record<string, string>;
+  const client = (fetch: unknown, options: Partial<HttpClientOptions> = {}) =>
+    new HttpClient({ baseUrl: "https://conditional.test", minIntervalMs: 0, fetch: fetch as typeof globalThis.fetch, ...options });
+
+  it("revalidates with If-Modified-Since and, on 304, returns the previous result", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json({ ok: 1 }, 200, { "last-modified": lastModified }))
+      .mockResolvedValueOnce(new Response(null, { status: 304 }));
+    const http = client(fetch);
+    const first = await http.getJson("/x/");
+    const second = await http.getJson("/x/");
+
+    expect(sentHeaders(fetch, 0)).not.toHaveProperty("If-Modified-Since");
+    expect(sentHeaders(fetch, 1)["If-Modified-Since"]).toBe(lastModified);
+    expect(first.notModified).toBe(false);
+    expect(second).toMatchObject({ status: 304, notModified: true, text: first.text });
+    expect(second.data).toBe(first.data);
+  });
+
+  it("revalidates with If-None-Match when the server sent an ETag", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(json({ ok: 1 }, 200, { etag: '"v1"' }))
+      .mockResolvedValueOnce(new Response(null, { status: 304 }));
+    const http = client(fetch);
+    await http.getJson("/x/");
+    await expect(http.getJson("/x/")).resolves.toMatchObject({ notModified: true });
+    expect(sentHeaders(fetch, 1)["If-None-Match"]).toBe('"v1"');
+  });
+
+  it("does not revalidate a response that had no validators", async () => {
+    const fetch = vi.fn(async () => json({ ok: 1 }));
+    const http = client(fetch);
+    await http.getJson("/x/");
+    await http.getJson("/x/");
+    expect(sentHeaders(fetch, 1)).not.toHaveProperty("If-Modified-Since");
+    expect(sentHeaders(fetch, 1)).not.toHaveProperty("If-None-Match");
+  });
+
+  it("forgets the least recently used response beyond responseCacheSize", async () => {
+    const fetch = vi.fn(async () => json({ ok: 1 }, 200, { "last-modified": lastModified }));
+    const http = client(fetch, { responseCacheSize: 1 });
+    await http.getJson("/a/");
+    await http.getJson("/b/"); // pushes /a/ out
+    await http.getJson("/a/");
+    expect(sentHeaders(fetch, 2)).not.toHaveProperty("If-Modified-Since");
+  });
+
+  it("treats a 304 it did not ask for as an HttpError", async () => {
+    const http = client(vi.fn(async () => new Response(null, { status: 304 })));
+    await expect(http.getJson("/x/")).rejects.toBeInstanceOf(HttpError);
+  });
+
+  it("shares one request between identical calls made while it is in flight", async () => {
+    const fetch = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return json({ ok: 1 });
+    });
+    const http = client(fetch);
+    const [a, b] = await Promise.all([http.getJson("/x/"), http.getJson("/x/")]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(a).toBe(b);
+  });
+
+  it("starts a new request once the shared one has finished", async () => {
+    const fetch = vi.fn(async () => json({ ok: 1 }));
+    const http = client(fetch);
+    await http.getJson("/x/");
+    await http.getJson("/x/");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("one caller cancelling does not cancel the shared request for the others", async () => {
+    let sentSignal: AbortSignal | undefined;
+    const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      sentSignal = init?.signal ?? undefined;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return json({ ok: 1 });
+    });
+    const http = client(fetch);
+    const controller = new AbortController();
+    const cancelled = http.getJson("/x/", { signal: controller.signal });
+    const kept = http.getJson("/x/");
+    const reason = new Error("user cancelled");
+    controller.abort(reason);
+
+    await expect(cancelled).rejects.toBe(reason);
+    await expect(kept).resolves.toMatchObject({ data: { ok: 1 } });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(sentSignal?.aborted).toBe(false);
+  });
+
+  it("cancels the shared request once every caller has cancelled", async () => {
+    let sentSignal: AbortSignal | undefined;
+    const fetch = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+      sentSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)));
+    });
+    const http = client(fetch);
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = http.getJson("/x/", { signal: first.signal });
+    const b = http.getJson("/x/", { signal: second.signal });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+    first.abort(new Error("first"));
+    expect(sentSignal?.aborted).toBe(false);
+    second.abort(new Error("second"));
+    await expect(a).rejects.toThrow("first");
+    await expect(b).rejects.toThrow("second");
+    expect(sentSignal?.aborted).toBe(true);
+  });
+
+  it("HuluClient returns the very same parsed Match on 304, without parsing again", async () => {
+    const text = readFileSync(new URL("../fixtures/match-82451.json", import.meta.url), "utf8");
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(text, { headers: { "last-modified": lastModified } }))
+      .mockResolvedValueOnce(new Response(null, { status: 304 }));
+    const hulu = new HuluClient({ baseUrl: "https://conditional-client.test", minIntervalMs: 0, fetch });
+    const first = await hulu.getMatch(82451);
+    const second = await hulu.getMatch(82451);
+    expect(second).toBe(first);
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 });
 

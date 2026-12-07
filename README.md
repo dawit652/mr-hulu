@@ -32,6 +32,8 @@ try {
 
 `parseMatch(json)` / `parseConfig(json)` validate and normalize a payload without any network access.
 
+Repeat requests are cheap. The client remembers each response's `Last-Modified` / `ETag` and revalidates with `If-Modified-Since` / `If-None-Match`; on `304 Not Modified` it returns the previous result, the very same parsed object, without parsing again. Identical calls made while one is in flight share that request, and cancelling one caller only cancels the request once every caller has cancelled. Results can be shared between calls, so treat them as read-only.
+
 ## Options
 
 | Option | Default | Purpose |
@@ -41,6 +43,7 @@ try {
 | `maxRetries` | `2` | Retries after the first attempt (so at most 3 attempts) for 429, 5xx, timeouts and network errors. |
 | `retryBaseDelayMs` / `retryMaxDelayMs` | `1000` / `30000` | Exponential backoff with jitter (50–100% of `base * 2^n`, capped). |
 | `maxRetryAfterMs` | `120000` | A 429 asking to wait longer than this is thrown, not waited out. |
+| `responseCacheSize` | `256` | Responses remembered per client for conditional requests, least recently used dropped first. `0` disables. |
 | `minIntervalMs` | `1000` | Minimum gap between request starts, shared by concurrent calls. |
 | `userAgent` | `mr-hulu-client/0.1 (+https://github.com/dawit652/mr-hulu)` | Honest client name plus a contact URL. |
 | `headers` | | Extra headers sent with every request, on top of the defaults `Accept: application/json` and `Accept-Encoding: gzip, deflate, br`. |

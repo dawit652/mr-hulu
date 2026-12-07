@@ -28,6 +28,8 @@ export interface CallOptions {
  */
 export class HuluClient {
   readonly http: HttpClient;
+  /** Parsed results keyed by response body, so a 304 returns the same object without re-parsing. */
+  private readonly parsed = new WeakMap<object, unknown>();
   private readonly locale: string;
   private readonly parseOptions: ParseOptions;
 
@@ -39,12 +41,12 @@ export class HuluClient {
 
   async getMatch(id: number, options: CallOptions = {}): Promise<Match> {
     const res = await this.getMatchResponse(id, options);
-    return parseMatch(res.data, res.url, this.parseOptions);
+    return this.parseOnce(res, () => parseMatch(res.data, res.url, this.parseOptions));
   }
 
   async getConfig(options: CallOptions = {}): Promise<SportConfig> {
     const res = await this.getConfigResponse(options);
-    return parseConfig(res.data, res.url, this.parseOptions);
+    return this.parseOnce(res, () => parseConfig(res.data, res.url, this.parseOptions));
   }
 
   /** Unvalidated response, including the raw body text. Used for saving fixtures. */
@@ -61,5 +63,18 @@ export class HuluClient {
 
   private get(path: string, { locale = this.locale, signal }: CallOptions): Promise<JsonResponse> {
     return this.http.getJson(path, { query: { locale }, ...(signal ? { signal } : {}) });
+  }
+
+  /**
+   * Parses each response body once. A 304, or a request shared by concurrent
+   * calls, returns the same object, so treat results as read-only.
+   */
+  private parseOnce<T>(res: JsonResponse, parse: () => T): T {
+    const body = res.data;
+    if (typeof body !== "object" || body === null) return parse();
+    if (this.parsed.has(body)) return this.parsed.get(body) as T;
+    const value = parse();
+    this.parsed.set(body, value);
+    return value;
   }
 }

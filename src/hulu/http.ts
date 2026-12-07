@@ -29,6 +29,11 @@ export interface HttpClientOptions {
   /** Backoff for attempt n is ~retryBaseDelayMs * 2^n, jittered, capped at retryMaxDelayMs. */
   retryBaseDelayMs: number;
   retryMaxDelayMs: number;
+  /**
+   * How many responses (by URL) to remember for conditional requests, dropping
+   * the least recently used first. 0 disables conditional requests.
+   */
+  responseCacheSize: number;
   /** A 429 whose Retry-After exceeds this is thrown immediately instead of waited out. */
   maxRetryAfterMs: number;
   /**
@@ -62,6 +67,22 @@ export interface JsonResponse {
   text: string;
   /** Parsed body. Not validated. */
   data: unknown;
+  /** True when the server answered 304: this is the remembered response, with the very same `data` object. */
+  notModified: boolean;
+}
+
+interface CachedResponse {
+  etag: string | null;
+  lastModified: string | null;
+  response: JsonResponse;
+}
+
+/** A request shared by every identical call made while it is in flight. */
+interface InFlight {
+  promise: Promise<JsonResponse>;
+  controller: AbortController;
+  /** Callers still waiting for it; when this drops to 0 the request is cancelled. */
+  waiting: number;
 }
 
 export const DEFAULT_HTTP_OPTIONS: HttpClientOptions = {
@@ -71,6 +92,7 @@ export const DEFAULT_HTTP_OPTIONS: HttpClientOptions = {
   retryBaseDelayMs: 1_000,
   retryMaxDelayMs: 30_000,
   maxRetryAfterMs: 120_000,
+  responseCacheSize: 256,
   minIntervalMs: 1_000,
   userAgent: "mr-hulu-client/0.1 (+https://github.com/dawit652/mr-hulu)",
   headers: {},
@@ -113,6 +135,9 @@ export function sharedLimiter(baseUrl: string): RateLimiter {
 }
 
 export class HttpClient {
+  /** Responses that can be revalidated, least recently used first. */
+  private readonly cache = new Map<string, CachedResponse>();
+  private readonly inflight = new Map<string, InFlight>();
   readonly options: Readonly<HttpClientOptions>;
   private readonly limiter: RateLimiter;
 
@@ -129,8 +154,55 @@ export class HttpClient {
     return url.toString();
   }
 
+  /**
+   * GETs JSON. Identical calls made while one is in flight share that request,
+   * and a remembered response is revalidated with If-None-Match/If-Modified-Since.
+   */
   async getJson(path: string, { query, signal }: RequestOptions = {}): Promise<JsonResponse> {
     const url = this.buildUrl(path, query);
+    signal?.throwIfAborted();
+    let shared = this.inflight.get(url);
+    if (!shared) {
+      const controller = new AbortController();
+      const entry: InFlight = {
+        controller,
+        waiting: 0,
+        promise: this.request(url, controller.signal).finally(() => {
+          if (this.inflight.get(url) === entry) this.inflight.delete(url);
+        }),
+      };
+      this.inflight.set(url, entry);
+      shared = entry;
+    }
+    return this.join(shared, signal);
+  }
+
+  /** Waits for a shared request. A caller's signal cancels only its own wait, unless it was the last one waiting. */
+  private join(shared: InFlight, signal: AbortSignal | undefined): Promise<JsonResponse> {
+    shared.waiting++;
+    return new Promise<JsonResponse>((resolve, reject) => {
+      let left = false;
+      const leave = (): boolean => {
+        if (left) return false;
+        left = true;
+        shared.waiting--;
+        signal?.removeEventListener("abort", onAbort);
+        return true;
+      };
+      const onAbort = () => {
+        if (!leave()) return;
+        if (shared.waiting === 0) shared.controller.abort(signal!.reason);
+        reject(signal!.reason);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      shared.promise.then(
+        (res) => leave() && resolve(res),
+        (err: unknown) => leave() && reject(err),
+      );
+    });
+  }
+
+  private async request(url: string, signal: AbortSignal): Promise<JsonResponse> {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       await withAbortReason(this.throttle(signal), signal);
@@ -151,6 +223,7 @@ export class HttpClient {
   private async attemptOnce(url: string, signal: AbortSignal | undefined): Promise<JsonResponse> {
     const { timeoutMs } = this.options;
     const timeout = AbortSignal.timeout(timeoutMs);
+    const cached = this.cachedResponse(url);
     let res: Response;
     let text: string;
     try {
@@ -160,6 +233,7 @@ export class HttpClient {
           // Explicit so it is the same over http and https (fetch's own default differs).
           "Accept-Encoding": "gzip, deflate, br",
           "User-Agent": this.options.userAgent,
+          ...conditionalHeaders(cached),
           ...this.options.headers,
         },
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -172,6 +246,8 @@ export class HttpClient {
       throw new NetworkError(`Network error requesting ${url}: ${(err as Error).message}`, url, { cause: err });
     }
 
+    // Unchanged since the response we revalidated: hand that back, already parsed.
+    if (res.status === 304 && cached) return { ...cached.response, status: 304, notModified: true };
     if (!res.ok) throw toHttpError(res, url, text, this.options.now());
 
     let data: unknown;
@@ -180,7 +256,9 @@ export class HttpClient {
     } catch {
       throw new ValidationError(`Response from ${url} is not valid JSON`, url);
     }
-    return { url, status: res.status, headers: res.headers, text, data };
+    const response: JsonResponse = { url, status: res.status, headers: res.headers, text, data, notModified: false };
+    this.remember(url, response);
+    return response;
   }
 
   /** Waits for this request's start slot on the (usually shared) limiter. */
@@ -201,6 +279,29 @@ export class HttpClient {
     // "Equal jitter": wait between 50% and 100% of the ceiling.
     return Math.round(ceiling / 2 + (ceiling / 2) * random());
   }
+
+  /** The remembered response for a URL, marking it most recently used. */
+  private cachedResponse(url: string): CachedResponse | undefined {
+    const entry = this.cache.get(url);
+    if (entry) {
+      this.cache.delete(url);
+      this.cache.set(url, entry);
+    }
+    return entry;
+  }
+
+  /** Remembers a response that can be revalidated, dropping the least recently used beyond the limit. */
+  private remember(url: string, response: JsonResponse): void {
+    this.cache.delete(url);
+    const etag = response.headers.get("etag");
+    const lastModified = response.headers.get("last-modified");
+    if (!etag && !lastModified) return;
+    this.cache.set(url, { etag, lastModified, response });
+    for (const oldest of this.cache.keys()) {
+      if (this.cache.size <= this.options.responseCacheSize) break;
+      this.cache.delete(oldest);
+    }
+  }
 }
 
 function toHttpError(res: Response, url: string, body: string, nowMs: number): HttpError {
@@ -214,6 +315,13 @@ function toHttpError(res: Response, url: string, body: string, nowMs: number): H
   }
   if (res.status >= 500) return new ServerError(res.status, url, snippet, message);
   return new HttpError(res.status, url, snippet, message);
+}
+
+function conditionalHeaders(cached: CachedResponse | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (cached?.etag) headers["If-None-Match"] = cached.etag;
+  if (cached?.lastModified) headers["If-Modified-Since"] = cached.lastModified;
+  return headers;
 }
 
 /** The API reports errors as `{"detail": "..."}`. */
