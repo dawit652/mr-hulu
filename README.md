@@ -65,6 +65,7 @@ All errors extend `HuluApiError` and carry the request `url`.
 | `NetworkError` | DNS, TLS, connection reset | Yes |
 | `ValidationError` | body is not JSON, fails the schema outside the lists of markets or config entries, or every entry of one such list fails; `issues` gives each failing path | No |
 | `HttpError` | any other non-2xx | No |
+| `CircuitOpenError` | `GuardedHuluClient` only: the circuit is open, so nothing was sent; carries `retryAt` and `reason` | No |
 
 Cancelling via `signal` rejects with your abort reason and never retries.
 
@@ -81,3 +82,21 @@ npm test
 ```
 
 Fixtures are saved exactly as received, and only after they pass validation. `fixtures/manifest.json` records the source URL, fetch time and `Last-Modified` for each file.
+
+## Circuit breaker
+
+`GuardedHuluClient` wraps a `HuluClient` and sends every call through a `CircuitBreaker`:
+
+- **Opens** after `failureThreshold` (default 3) calls in a row fail with a 5xx, a network error or a timeout, each after its own retries, or immediately on a single 403.
+- **While open, nothing is sent.** New calls reject with `CircuitOpenError`, and calls already waiting (in the rate limiter, a retry sleep, or in flight) are cancelled.
+- **After the cooldown** (default 15 minutes) the next call is the only probe; other calls keep failing fast. Success closes the circuit. A failed probe re-opens it with double the cooldown, up to `maxCooldownMs` (default 4 hours).
+- `onCircuitOpen` is the alert hook (default `console.error`), with the reason (`forbidden`, `failures` or `rate_limited`). `onCircuitClose` reports how long requests were blocked.
+
+A 404 or an unexpected payload counts as the server answering. A 429 neither counts nor resets the streak, since `HttpClient` already honours `Retry-After`, but a probe answered with 429 re-opens the circuit.
+
+```ts
+const hulu = new GuardedHuluClient(
+  new HuluClient(),
+  new CircuitBreaker({ onCircuitOpen: (info) => alertOps(`Hulusport circuit open: ${info.reason}`) }),
+);
+```

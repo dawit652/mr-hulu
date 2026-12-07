@@ -69,6 +69,20 @@ export class ValidationError extends HuluApiError {
   }
 }
 
+export type CircuitOpenReason = "forbidden" | "failures" | "rate_limited";
+
+/** The circuit breaker is open, so the request was not sent. `url` is the endpoint path. */
+export class CircuitOpenError extends HuluApiError {
+  constructor(
+    target: string,
+    /** Earliest time a probe request may be sent. */
+    readonly retryAt: Date,
+    readonly reason: CircuitOpenReason,
+  ) {
+    super(`Circuit open (${reason}): not requesting ${target} before ${retryAt.toISOString()}`, target);
+  }
+}
+
 export function isRetryable(err: unknown): boolean {
   return (
     err instanceof RateLimitError ||

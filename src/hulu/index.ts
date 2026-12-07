@@ -14,3 +14,12 @@ export * from "./errors.js";
 export { normalizeConfig, normalizeMatch, parseConfig, parseMatch, type ParseOptions } from "./normalize.js";
 export * from "./schemas.js";
 export type * from "./types.js";
+export {
+  CircuitBreaker,
+  DEFAULT_CIRCUIT_BREAKER_OPTIONS,
+  GuardedHuluClient,
+  type CircuitBreakerOptions,
+  type CircuitCloseInfo,
+  type CircuitOpenInfo,
+  type CircuitState,
+} from "./circuit-breaker.js";
